@@ -161,6 +161,9 @@ as needed.
   the manual's memory map, often labelled "GPIO" there.
 - `ccu_base`: the base address of the main clock control unit (CCU). Can be
   found in the manual's memory map, often labelled "CCU" there.
+- `spi_base`: the base address of the first of the main SPI controllers, the
+  one that is used by the BootROM for SPI flash booting. The address can be
+  found in the manual's memory map, often labelled "SPI0" there.
 - `flags`: Various boolean properties/quirks:
   - `NEEDS_L2EN` (bit 0): flag to determine whether payload code must enable
     the L2 cache. This is only needed for the two oldest SoCs, and can be left
