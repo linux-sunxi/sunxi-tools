@@ -164,6 +164,14 @@ as needed.
 - `spi_base`: the base address of the first of the main SPI controllers, the
   one that is used by the BootROM for SPI flash booting. The address can be
   found in the manual's memory map, often labelled "SPI0" there.
+- `spi_pins`: a 32-bit value encoding the port C pins used for the basic SPI
+  connectivity: SPI0_MISO, SPI0_MOSI, SPI0_CLK, SPI0_CS0. Each pin number
+  occupies 8 bits in the value, the order does not matter. Use the SPI_PINS()
+  macro to encode this value. Can be found in the GPIO section of the manual,
+  in the multi-function port table.
+- `spi_pinmux`: the pinmux value used to select the SPI0 multiplex on the SPI0
+  port C pins. Can be found in the GPIO section of the manual, in the
+  multi-function port table (the number shown in the column's head).
 - `flags`: Various boolean properties/quirks:
   - `NEEDS_L2EN` (bit 0): flag to determine whether payload code must enable
     the L2 cache. This is only needed for the two oldest SoCs, and can be left
