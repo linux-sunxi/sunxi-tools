@@ -87,6 +87,7 @@ typedef unsigned char u8;
 #define R329_UART0_BASE		0x02500000
 #define R329_PIO_BASE		0x02000400
 #define R329_CCM_BASE		0x02001000
+#define A733_CCM_BASE		0x02002000
 
 #define V853_PIO_BASE		0x02000000
 
@@ -95,6 +96,7 @@ typedef unsigned char u8;
 #define SRAM_A1_ADDR_0		0x00000000
 #define SRAM_A1_ADDR_10000	0x00010000
 #define SRAM_A1_ADDR_20000	0x00020000
+#define SRAM_A2_ADDR_47000	0x00047000
 #define SRAM_A1_ADDR_100000	0x00100000
 
 /*****************************************************************************
