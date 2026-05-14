@@ -358,6 +358,13 @@ static uint32_t fel_to_spl_thunk[] = {
 	#include "thunks/fel-to-spl-thunk.h"
 };
 
+/* Appended to fel-to-spl-thunk.S, in this order. */
+struct spl_thunk_args {
+	uint32_t spl_addr, spl_size, checksum;
+	uint32_t entry, status_addr;
+	sram_swap_buffers swaps[];
+};
+
 #define	DRAM_BASE		0x40000000
 #define	DRAM_SIZE		0x80000000
 
@@ -818,39 +825,196 @@ void aw_restore_and_enable_mmu(feldev_handle *dev,
 	free(tt);
 }
 
-/* Minimum offset of the main U-Boot image within u-boot-sunxi-with-spl.bin. */
-#define SPL_MIN_OFFSET 0x8000
+struct spl_image {
+	uint32_t size;          /* word-aligned size of the SRAM image */
+	uint32_t checksum;      /* sum of its little-endian words */
+	uint32_t entry;         /* address to call after the SRAM swap */
+	uint32_t payload_offset; /* file offset of the optional next stage */
+	const char *dt_name;
+	uint8_t *toc0_sram;     /* free after upload; eGON uses the input buffer */
+};
 
-uint32_t aw_fel_write_and_execute_spl(feldev_handle *dev, uint8_t *buf, size_t len)
+#define SPL_CHECKSUM_SEED	0x5f0a6c39U
+#define SPL_MIN_OFFSET		0x8000 /* binman's minimum SPL slot size */
+
+/* On-disk TOC0 headers, as in U-Boot's include/sunxi_image.h. */
+struct toc0_header {
+	uint8_t name[8];
+	uint32_t magic, checksum, serial, status, num_items, length;
+	uint8_t platform[4], reserved[8], end[4];
+};
+
+struct toc0_item {
+	uint32_t name, offset, length, status, type, load_addr;
+	uint8_t reserved[4], end[4];
+};
+
+#define TOC0_MAIN_MAGIC		0x89119800
+#define TOC0_ITEM_FIRMWARE	0x00010202
+
+static uint32_t get_le32(const uint8_t *buf)
+{
+	uint32_t word;
+
+	memcpy(&word, buf, sizeof(word));
+	return le32toh(word);
+}
+
+static uint32_t word_sum(const uint8_t *buf, uint32_t len)
+{
+	uint32_t sum = 0;
+
+	for (; len; len -= 4, buf += 4)
+		sum += get_le32(buf);
+	return sum;
+}
+
+/* Both formats sum the image with the checksum field set to the seed. */
+static uint32_t expected_word_sum(uint32_t checksum)
+{
+	return 2 * checksum - SPL_CHECKSUM_SEED;
+}
+
+static const char *parse_egon(const uint8_t *buf, size_t len, uint32_t spl_addr,
+			      struct spl_image *spl)
+{
+	if (len < 32 || memcmp(buf + 4, "eGON.BT0", 8))
+		return "SPL: eGON or TOC0 header not found";
+	spl->size = get_le32(buf + 0x10);
+	if (spl->size < 32 || spl->size > len || (spl->size & 3))
+		return "SPL: bad length in the eGON header";
+	spl->checksum = word_sum(buf, spl->size);
+	if (spl->checksum != expected_word_sum(get_le32(buf + 0x0c)))
+		return "SPL: checksum check failed";
+	spl->entry = spl_addr; /* the first word branches over the header */
+	spl->payload_offset = spl->size < SPL_MIN_OFFSET ? SPL_MIN_OFFSET : spl->size;
+
+	if (spl->size >= 0x24 && !memcmp(buf + 0x14, "SPL", 3) && buf[0x17] >= 2) {
+		uint32_t off = get_le32(buf + 0x20);
+
+		if (off && off < spl->size && memchr(buf + off, 0, spl->size - off))
+			spl->dt_name = (const char *)buf + off;
+	}
+	return NULL;
+}
+
+static uint32_t toc0_payload_offset(const uint8_t *buf, size_t len, uint32_t length)
+{
+	uint32_t end = len < SPL_MIN_OFFSET ? len : SPL_MIN_OFFSET;
+
+	/* Allow both directly appended images and U-Boot's padded SPL slot. */
+	for (uint32_t i = length; i < end; i++)
+		if (buf[i] != 0xff && buf[i] != 0)
+			return length;
+	return length < end ? end : length;
+}
+
+static const char *parse_toc0(const uint8_t *buf, size_t len, uint32_t spl_addr,
+			      uint32_t sram_size, struct spl_image *spl)
+{
+	struct toc0_header header;
+	uint32_t count, length, offset = 0, size = 0, entry = 0, pos;
+	uint64_t staged_size;
+
+	if (len < sizeof(header))
+		return "TOC0: truncated header";
+	memcpy(&header, buf, sizeof(header));
+	count = le32toh(header.num_items);
+	length = le32toh(header.length);
+	if (le32toh(header.magic) != TOC0_MAIN_MAGIC ||
+	    memcmp(header.end, "MIE;", 4) || length < sizeof(header) ||
+	    length > len || (length & 3) || !count ||
+	    count > (length - sizeof(header)) / sizeof(struct toc0_item))
+		return "TOC0: invalid header";
+	if (word_sum(buf, length) != expected_word_sum(le32toh(header.checksum)))
+		return "TOC0: checksum mismatch";
+
+	for (uint32_t i = 0; i < count; i++) {
+		struct toc0_item item;
+		uint32_t off, n;
+
+		memcpy(&item, buf + sizeof(header) + i * sizeof(item), sizeof(item));
+		off = le32toh(item.offset);
+		n = le32toh(item.length);
+		if (memcmp(item.end, "IIE;", 4) || off > length || n > length - off ||
+		    (n && off < sizeof(header) + count * sizeof(item)))
+			return "TOC0: invalid item";
+		if (!size && le32toh(item.name) == TOC0_ITEM_FIRMWARE && n && item.load_addr) {
+			offset = off;
+			size = n;
+			entry = le32toh(item.load_addr);
+		}
+	}
+	if (!size)
+		return "TOC0: no loadable SPL item found";
+	if (entry < spl_addr || (entry & 3) || entry - spl_addr < sizeof(header))
+		return "TOC0: invalid SPL load address";
+	pos = entry - spl_addr;
+	staged_size = ((uint64_t)pos + size + 3) & ~UINT64_C(3);
+	if (staged_size > sram_size || spl_addr + staged_size > (UINT64_C(1) << 32))
+		return "TOC0: SPL item does not fit in SRAM";
+
+	/*
+	 * The firmware's file offset is not its SRAM offset. Keep the original
+	 * header and as much of the prefix as fits before the firmware in SRAM.
+	 */
+	spl->toc0_sram = calloc(1, staged_size);
+	if (!spl->toc0_sram)
+		return "TOC0: failed to allocate SPL buffer";
+	memcpy(spl->toc0_sram, buf, pos < offset ? pos : offset);
+	memcpy(spl->toc0_sram + pos, buf + offset, size);
+	spl->size = staged_size;
+	spl->checksum = word_sum(spl->toc0_sram, spl->size);
+	spl->entry = entry;
+	spl->payload_offset = toc0_payload_offset(buf, len, length);
+	return NULL;
+}
+
+/* Return NULL on success, otherwise a diagnostic. The input is not modified. */
+static const char *parse_spl_image(const uint8_t *buf, size_t len,
+				   uint32_t spl_addr, uint32_t sram_size,
+				   struct spl_image *spl)
+{
+	*spl = (struct spl_image){ 0 };
+	if (len >= 8 && !memcmp(buf, "TOC0.GLH", 8))
+		return parse_toc0(buf, len, spl_addr, sram_size, spl);
+	return parse_egon(buf, len, spl_addr, spl);
+}
+
+static void aw_fel_write_and_execute_spl(feldev_handle *dev, const uint8_t *buf,
+					 const struct spl_image *spl)
 {
 	soc_info_t *soc_info = dev->soc_info;
-	sram_swap_buffers *swap_buffers;
+	sram_swap_buffers *swap_buffers = soc_info->swap_buffers;
+	uint32_t magic_addr = soc_info->spl_addr + (spl->toc0_sram ? 0 : 4);
+	struct spl_thunk_args *args;
 	char header_signature[9] = { 0 };
-	size_t i, thunk_size;
+	size_t i, num_swaps, thunk_size, len = spl->size;
 	uint32_t *thunk_buf;
 	uint32_t sp, sp_irq;
-	uint32_t spl_checksum, spl_len, spl_len_limit;
-	uint32_t *buf32 = (uint32_t *)buf;
+	uint32_t spl_len_limit = soc_info->sram_size;
 	uint32_t cur_addr = soc_info->spl_addr;
 	uint32_t *tt = NULL;
 
-	if (!soc_info || !soc_info->swap_buffers)
-		pr_fatal("SPL: Unsupported SoC type\n");
-	if (len < 32 || memcmp(buf + 4, "eGON.BT0", 8) != 0)
-		pr_fatal("SPL: eGON header is not found\n");
+	/* Check the complete SRAM layout before writing any part of the SPL. */
+	for (num_swaps = 0; swap_buffers[num_swaps].size; num_swaps++) {
+		uint32_t backup = swap_buffers[num_swaps].buf2;
 
-	spl_checksum = 2 * le32toh(buf32[3]) - 0x5F0A6C39;
-	spl_len = le32toh(buf32[4]);
+		if (backup >= cur_addr && backup - cur_addr < spl_len_limit)
+			spl_len_limit = backup - cur_addr;
+	}
+	if (soc_info->thunk_addr >= cur_addr &&
+	    soc_info->thunk_addr - cur_addr < spl_len_limit)
+		spl_len_limit = soc_info->thunk_addr - cur_addr;
+	if (spl->size > spl_len_limit)
+		pr_fatal("SPL: too large (need %u, have %u)\n",
+			 spl->size, spl_len_limit);
 
-	if (spl_len > len || (spl_len % 4) != 0)
-		pr_fatal("SPL: bad length in the eGON header\n");
-
-	len = spl_len;
-	for (i = 0; i < len / 4; i++)
-		spl_checksum -= le32toh(buf32[i]);
-
-	if (spl_checksum != 0)
-		pr_fatal("SPL: checksum check failed\n");
+	thunk_size = sizeof(fel_to_spl_thunk) + sizeof(*args) +
+		     (num_swaps + 1) * sizeof(*swap_buffers);
+	if (thunk_size > soc_info->thunk_size)
+		pr_fatal("SPL: bad thunk size (need %zu, have %u)\n",
+			 thunk_size, soc_info->thunk_size);
 
 	if (soc_info->flags & NEEDS_L2EN) {
 		pr_info("Enabling the L2 cache\n");
@@ -882,13 +1046,7 @@ uint32_t aw_fel_write_and_execute_spl(feldev_handle *dev, uint8_t *buf, size_t l
 		tt = aw_generate_mmu_translation_table();
 	}
 
-	spl_len_limit = soc_info->sram_size;
-
-	swap_buffers = soc_info->swap_buffers;
-	for (i = 0; swap_buffers[i].size; i++) {
-		if ((swap_buffers[i].buf2 >= soc_info->spl_addr) &&
-		    (swap_buffers[i].buf2 < soc_info->spl_addr + spl_len_limit))
-			spl_len_limit = swap_buffers[i].buf2 - soc_info->spl_addr;
+	for (i = 0; i < num_swaps; i++) {
 		if (len > 0 && cur_addr < swap_buffers[i].buf1) {
 			uint32_t tmp = swap_buffers[i].buf1 - cur_addr;
 			if (tmp > len)
@@ -909,31 +1067,21 @@ uint32_t aw_fel_write_and_execute_spl(feldev_handle *dev, uint8_t *buf, size_t l
 		}
 	}
 
-	/* Clarify the SPL size limitations, and bail out if they are not met */
-	if (soc_info->thunk_addr - soc_info->spl_addr < spl_len_limit)
-		spl_len_limit = soc_info->thunk_addr - soc_info->spl_addr;
-
-	if (spl_len > spl_len_limit)
-		pr_fatal("SPL: too large (need %u, have %u)\n",
-			 spl_len, spl_len_limit);
-
 	/* Write the remaining part of the SPL */
 	if (len > 0)
 		aw_fel_write(dev, buf, cur_addr, len);
 
-	thunk_size = sizeof(fel_to_spl_thunk) + sizeof(soc_info->spl_addr) +
-		     (i + 1) * sizeof(*swap_buffers);
-
-	if (thunk_size > soc_info->thunk_size)
-		pr_fatal("SPL: bad thunk size (need %d, have %d)\n",
-			 (int)sizeof(fel_to_spl_thunk), soc_info->thunk_size);
-
 	thunk_buf = malloc(thunk_size);
+	if (!thunk_buf)
+		pr_fatal("SPL: failed to allocate thunk buffer\n");
 	memcpy(thunk_buf, fel_to_spl_thunk, sizeof(fel_to_spl_thunk));
-	memcpy(thunk_buf + sizeof(fel_to_spl_thunk) / sizeof(uint32_t),
-	       &soc_info->spl_addr, sizeof(soc_info->spl_addr));
-	memcpy(thunk_buf + sizeof(fel_to_spl_thunk) / sizeof(uint32_t) + 1,
-	       swap_buffers, (i + 1) * sizeof(*swap_buffers));
+	args = (void *)(thunk_buf + ARRAY_SIZE(fel_to_spl_thunk));
+	args->spl_addr = soc_info->spl_addr;
+	args->spl_size = spl->size;
+	args->checksum = spl->checksum;
+	args->entry = spl->entry;
+	args->status_addr = magic_addr + 4;
+	memcpy(args->swaps, swap_buffers, (num_swaps + 1) * sizeof(*swap_buffers));
 
 	for (i = 0; i < thunk_size / sizeof(uint32_t); i++)
 		thunk_buf[i] = htole32(thunk_buf[i]);
@@ -950,15 +1098,13 @@ uint32_t aw_fel_write_and_execute_spl(feldev_handle *dev, uint8_t *buf, size_t l
 	nanosleep(&req, NULL);
 
 	/* Read back the result and check if everything was fine */
-	aw_fel_read(dev, soc_info->spl_addr + 4, header_signature, 8);
-	if (strcmp(header_signature, "eGON.FEL") != 0)
+	aw_fel_read(dev, magic_addr, header_signature, 8);
+	if (strcmp(header_signature, spl->toc0_sram ? "TOC0.FEL" : "eGON.FEL") != 0)
 		pr_fatal("SPL: failure code '%s'\n", header_signature);
 
 	/* re-enable the MMU if it was enabled by BROM */
 	if (tt != NULL)
 		aw_restore_and_enable_mmu(dev, soc_info, tt);
-
-	return spl_len;
 }
 
 /*
@@ -1034,50 +1180,34 @@ static void aw_fel_write_uboot_image(feldev_handle *dev, uint8_t *buf,
 	uboot_size = data_size;
 }
 
-static const char *spl_get_dtb_name(uint8_t *spl_buf)
-{
-	uint32_t dt_offset;
-
-	if (memcmp(spl_buf + 4, "eGON.BT0", 8))
-		return NULL;
-
-	if (memcmp(spl_buf + 0x14, "SPL", 3))
-		return NULL;
-
-	if (spl_buf[0x17] < 0x2)			/* only since v0.2 */
-		return NULL;
-
-	memcpy(&dt_offset, spl_buf + 0x20, 4);
-	dt_offset = le32toh(dt_offset);
-
-	if (verbose)
-		printf("found DT name in SPL header: %s\n", spl_buf + dt_offset);
-
-	return (char *)spl_buf + dt_offset;
-}
-
 /*
  * This function handles the common part of both "spl" and "uboot" commands.
  */
 void aw_fel_process_spl_and_uboot(feldev_handle *dev, const char *filename)
 {
+	soc_info_t *soc = dev->soc_info;
+	struct spl_image spl;
+	const char *err;
 	size_t size;
-	uint32_t offset;
-	/* load file into memory buffer */
 	uint8_t *buf = load_file(filename, &size);
-	const char *dt_name = spl_get_dtb_name(buf);
 
-	/* write and execute the SPL from the buffer */
-	offset = aw_fel_write_and_execute_spl(dev, buf, size);
+	if (!soc || !soc->swap_buffers)
+		pr_fatal("SPL: Unsupported SoC type\n");
+	err = parse_spl_image(buf, size, soc->spl_addr, soc->sram_size, &spl);
+	if (err)
+		pr_fatal("%s\n", err);
+	if (spl.toc0_sram)
+		pr_info("TOC0: SPL entry 0x%08x, payload offset 0x%x\n",
+			spl.entry, spl.payload_offset);
+	if (spl.dt_name)
+		pr_info("found DT name in SPL header: %s\n", spl.dt_name);
 
-	/* check for optional main U-Boot binary (and transfer it, if applicable) */
-	if (size > offset) {
-		/* U-Boot pads to at least 32KB */
-		if (offset < SPL_MIN_OFFSET)
-			offset = SPL_MIN_OFFSET;
-		aw_fel_write_uboot_image(dev, buf + offset, size - offset,
-					 dt_name);
-	}
+	aw_fel_write_and_execute_spl(dev, spl.toc0_sram ? spl.toc0_sram : buf,
+				     &spl);
+	if (size > spl.payload_offset)
+		aw_fel_write_uboot_image(dev, buf + spl.payload_offset,
+					 size - spl.payload_offset, spl.dt_name);
+	free(spl.toc0_sram);
 	free(buf);
 }
 
@@ -1098,10 +1228,14 @@ void aw_fel_process_spl_and_uboot(feldev_handle *dev, const char *filename)
 #define SPL_MAX_VERSION			SPL_VERSION(0, 31)
 bool have_sunxi_spl(feldev_handle *dev, uint32_t spl_addr)
 {
-	uint8_t spl_signature[4];
+	uint8_t header[0x18];
+	const uint8_t *spl_signature = header + 0x14;
 
-	aw_fel_read(dev, spl_addr + 0x14,
-		&spl_signature, sizeof(spl_signature));
+	aw_fel_read(dev, spl_addr, header, sizeof(header));
+	if (!memcmp(header, "TOC0.FEL", 8)) {
+		pr_error("TOC0: no SPL header fields to pass a FEL script or uEnv address\n");
+		return false;
+	}
 
 	if (memcmp(spl_signature, SPL_SIGNATURE, 3) != 0)
 		return false; /* signature mismatch, no "sunxi" SPL */

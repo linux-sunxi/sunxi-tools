@@ -76,7 +76,7 @@ They are interpretated as decimal numbers otherwise.
 .PP
 .B spl <filename>
 .RS 4
-Load and execute U-Boot SPL.
+Load and execute an eGON SPL or the firmware item from a TOC0 image.
 .sp
 Upload the given binary file to the appropriate SRAM location, carefully
 moving the FEL stack out of the way in the process. The binary is then
@@ -94,6 +94,9 @@ it.
 like "spl", but actually starts U-Boot. U-Boot execution will take place
 when the fel utility exits. This allows combining "uboot" with further "write"
 commands, to transfer other files possibly needed for the boot.
+.sp
+With a TOC0 SPL, files can still be written to memory, but the automatic
+handoff of a boot script or uEnv.txt address requires an extended eGON header.
 .RE
 .PP
 .B hex[dump] <address> <length>
