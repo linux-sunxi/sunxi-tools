@@ -99,9 +99,6 @@ as needed.
   A 512-byte area below the lowest address of the end region is a good choice.
 - `thunk_size`: The available space at `thunk_addr`. 512 bytes are recommended,
   but a smaller region might be sufficient, if space is really tight.
-- `needs_l2en`: Boolean flag to determine whether payload code must enable
-  the L2 cache. This is only needed for the two oldest SoCs, and can be left
-  out (set to `false`) for every other SoC.
 - `mmu_tt_addr`: Address of some memory area (16KB in size, and 16KB aligned)
   to hold the page tables during the FEL operation. This improves the USB
   transfer speed, typically at least by a factor of 2. So far only 32-bit SoCs
@@ -137,12 +134,6 @@ as needed.
   the value to write to that address to trigger a watchdog reset. The values
   can be found in the manual, and are required to implement the `wdreset`
   functionality.
-- `sid_fix`: Boolean flag to enable a workaround for a broken SID
-  implementation, where the MMIO based register reads do not correctly reflect
-  the SID eFuses. Only needed on the H3.
-- `icache_fix`: Boolean flag to disable the instruction cache when writing
-  and executing uploaded code. This is needed on some SoCs before the first
-  write, to prevent stale code to be executed.
 - `sec_boot_wa`: Selects a method to work around "secure boot" FEL limitations.
   With the secure efuse burnt, FEL runs in non-secure state, which cannot
   access all system registers, initialise the GIC properly, or switch to 64-bit.
@@ -166,6 +157,36 @@ as needed.
   any buffers used by the BootROM code, as far as they are located in the
   first part of SRAM (A1). Any data used by the BROM towards the end of the
   SRAM does not need to be backed up.
+- `gpio_base`: the base address of the main pincontrol IP. Can be found in
+  the manual's memory map, often labelled "GPIO" there.
+- `ccu_base`: the base address of the main clock control unit (CCU). Can be
+  found in the manual's memory map, often labelled "CCU" there.
+- `spi_base`: the base address of the first of the main SPI controllers, the
+  one that is used by the BootROM for SPI flash booting. The address can be
+  found in the manual's memory map, often labelled "SPI0" there.
+- `spi_pins`: a 32-bit value encoding the port C pins used for the basic SPI
+  connectivity: SPI0_MISO, SPI0_MOSI, SPI0_CLK, SPI0_CS0. Each pin number
+  occupies 8 bits in the value, the order does not matter. Use the SPI_PINS()
+  macro to encode this value. Can be found in the GPIO section of the manual,
+  in the multi-function port table.
+- `spi_pinmux`: the pinmux value used to select the SPI0 multiplex on the SPI0
+  port C pins. Can be found in the GPIO section of the manual, in the
+  multi-function port table (the number shown in the column's head).
+- `flags`: Various boolean properties/quirks:
+  - `NEEDS_L2EN` (bit 0): flag to determine whether payload code must enable
+    the L2 cache. This is only needed for the two oldest SoCs, and can be left
+    out (set to `false`) for every other SoC.
+  - `NEEDS_SID_FIX` (bit 1): flag to enable a workaround for a broken SID
+    implementation, where the MMIO based register reads do not correctly reflect
+    the SID eFuses. Only needed on the H3.
+  - `NEEDS_ICACHE_FIX` (bit 2): flag to disable the instruction cache when
+    writing and executing uploaded code. This is needed on some SoCs before the
+    first write, to prevent stale code to be executed.
+  - `H6_STYLE_CLOCKS` (bit 3): indicate that the SoC has a CCU that uses the H6
+    style, so it holds and reset and clock gate bits for each group of
+    peripherals in one register.
+  - `GPIO_NCAT2` (bit 4): indicate that the SoC has a pincontrol device that
+    uses 48 bytes per port bank, instead of the 36 bytes for traditional SoCs.
 
 ### example SRAM memory map usage on H616
 
