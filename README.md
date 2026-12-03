@@ -110,6 +110,12 @@ To install the dependencies on Ubuntu 20.04 using package manager:
 sudo apt install libusb-1.0-0-dev libz-dev libfdt-dev
 ```
 
+To install the dependencies on openSUSE using package manager:
+
+```bash
+sudo zypper install libusb-1_0-devel zlib-devel libfdt-devel
+```
+
 Available build targets:
 
 * `make tools`
