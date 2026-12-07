@@ -104,16 +104,17 @@ and library) to be installed for `sunxi-fel`. Unless you explicitly pass
 *LIBUSB_CFLAGS* and *LIBUSB_LIBS* to the make utility, `pkg-config` is also
 needed. Development versions of zlib and libfdt are also required.
 
-To install the dependencies on Ubuntu 20.04 using package manager:
+To install the dependencies on various Linux distros:
 
 ```bash
+#     Debian/Ubuntu:
 sudo apt install libusb-1.0-0-dev libz-dev libfdt-dev
-```
-
-To install the dependencies on openSUSE using package manager:
-
-```bash
+#     OpenSUSE:
 sudo zypper install libusb-1_0-devel zlib-devel libfdt-devel
+#     Fedora/Redhat:
+sudo dnf install libusb1-devel zlib-ng-devel libfdt-devel
+#     Arch Linux:
+sudo pacman -S libusb zlib dtc
 ```
 
 Available build targets:
