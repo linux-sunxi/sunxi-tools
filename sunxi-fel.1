@@ -40,6 +40,16 @@ Enable verbose logging.
 "write" transfers show a progress bar.
 .RE
 .sp
+.B \-\-no-high-speed
+.RS 4
+Disable automatic high-speed USB switching. On supported SoCs, automatic
+switching requires a full-speed connection, a readable nonzero SID, and
+both FEL bulk endpoint descriptors. If any are unavailable, the current
+USB speed is retained. After switching,
+user commands resume only on a newly enumerated high-speed device with
+the same SID.
+.RE
+.sp
 .B \-l, \-\-list
 .RS 4
 Enumerate all (USB) FEL devices and exit.
@@ -58,7 +68,8 @@ Use specific USB bus and device number
 .B \-\-sid SID
 .RS 4
 Select a device by its SID key (exact match). The SID key of a particular
-device can be queried using the "sid" command.
+device can be queried using the "sid" command. If more than one device
+matches, use the bus and device number instead.
 .RE
 .SH "SUNXI-FEL COMMANDS"
 sunxi-fel can take several commands, each followed by their parameters, and

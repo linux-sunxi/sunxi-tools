@@ -25,6 +25,7 @@
 /* USB identifiers for Allwinner device in FEL mode */
 #define AW_USB_VENDOR_ID	0x1F3A
 #define AW_USB_PRODUCT_ID	0xEFE8
+#define FEL_SID_STR_SIZE	36
 
 typedef struct _felusb_handle felusb_handle; /* opaque data type */
 
@@ -34,6 +35,8 @@ typedef struct {
 	struct aw_fel_version soc_version;
 	soc_name_t soc_name;
 	soc_info_t *soc_info;
+	bool usb_full_speed;
+	bool disconnected;
 } feldev_handle;
 
 /* list_fel_devices() will return an array of this type */
@@ -55,16 +58,21 @@ feldev_handle *feldev_open(int busnum, int devnum,
 void feldev_close(feldev_handle *dev);
 
 feldev_list_entry *list_fel_devices(size_t *count);
+feldev_handle *feldev_open_by_sid(const char *sid);
+feldev_handle *feldev_exec_reconnect(feldev_handle *dev, uint32_t addr, const char *sid);
+bool feldev_read_sid_string(feldev_handle *dev, char *str);
+void fel_format_sid(char *str, const uint32_t sid[4]);
 
 /* FEL functions */
 
-void aw_fel_read(feldev_handle *dev, uint32_t offset, void *buf, size_t len);
-void aw_fel_write(feldev_handle *dev, const void *buf, uint32_t offset, size_t len);
+bool aw_fel_read(feldev_handle *dev, uint32_t offset, void *buf, size_t len);
+bool aw_fel_write(feldev_handle *dev, const void *buf, uint32_t offset, size_t len);
 void aw_fel_write_buffer(feldev_handle *dev, const void *buf, uint32_t offset,
 			 size_t len, bool progress);
-void aw_fel_execute(feldev_handle *dev, uint32_t offset);
+bool aw_fel_execute(feldev_handle *dev, uint32_t offset);
+void aw_fel_execute_may_disconnect(feldev_handle *dev, uint32_t offset);
 
-void fel_readl_n(feldev_handle *dev, uint32_t addr, uint32_t *dst, size_t count);
+bool fel_readl_n(feldev_handle *dev, uint32_t addr, uint32_t *dst, size_t count);
 void fel_writel_n(feldev_handle *dev, uint32_t addr, uint32_t *src, size_t count);
 
 void fel_memmove(feldev_handle *dev,
