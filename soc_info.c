@@ -748,6 +748,9 @@ soc_info_t soc_info_table[] = {
 		.watchdog     = &wd_a523_compat,
 		.gpio_base    = V853_PIO_BASE,
 		.ccu_base     = R329_CCM_BASE,
+		.spi_base     = A523_SPI_BASE,
+		.spi_pins     = SPI_PINS(12, 2, 3, 4),
+		.spi_pinmux   = SUN50I_GPC_SPI0,
 		.flags        = NEEDS_ICACHE_FIX | FLAGS_NCAT2,
 	},{
 		.soc_id       = 0x1855, /* Allwinner A133 */
