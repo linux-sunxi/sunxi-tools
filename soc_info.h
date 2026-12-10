@@ -170,6 +170,10 @@ typedef struct {
 	enum secure_boot_workaround	sec_boot_wa;
 	/* A secure-only memory address with non-zero content */
 	uint32_t           sec_mem_addr;
+	/* SRAM address that holds the pointer to the BROM FEL context.
+	 * The context holds the flags that gate FEL EXECUTE on TOC0-fused
+	 * SoCs, see aw_fel_disable_smc_exec_gate(). */
+	uint32_t           fel_ctx_ptr_addr;
 	/* Max bytes per FEL read/write request; 0 = unlimited (default).
 	 * This is a host-side chunk size. It is not a BROM limit. */
 	uint32_t           max_fel_write;

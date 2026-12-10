@@ -669,6 +669,80 @@ static void handle_secure_boot(feldev_handle *dev)
 }
 
 /*
+ * BROM FEL context fields (A523). The pointer to the context is at
+ * soc_info->fel_ctx_ptr_addr.
+ *
+ * The BROM runs a FEL EXECUTE request only if both conditions are true:
+ *  - the SMC exec gate is 0, or the secure monitor accepts the address;
+ *  - the image is marked as verified.
+ * The gate is set when eFuse bit 11 is set and the BROM is in TOC0 mode.
+ * The "secure boot" field is set when eFuse bit 12 is set and the BROM is
+ * in TOC0 mode. If that field is 0, EXECUTE marks the image as verified.
+ * If it is 1, only a successful image verification sets the mark.
+ */
+#define FEL_CTX_SMC_EXEC_GATE	0x4c
+#define FEL_CTX_IMAGE_VERIFIED	0x58
+#define FEL_CTX_SECURE_BOOT	0x5c
+
+static uint32_t aw_fel_ctx_readl(feldev_handle *dev, uint32_t ctx, uint32_t off)
+{
+	uint32_t val;
+
+	aw_fel_read(dev, ctx + off, &val, sizeof(val));
+	return le32toh(val);
+}
+
+/* Use the FEL write request only: the I-cache fix runs code. */
+static void aw_fel_ctx_writel(feldev_handle *dev, uint32_t ctx, uint32_t off,
+			      uint32_t val)
+{
+	val = htole32(val);
+	aw_fel_write_buffer(dev, &val, ctx + off, sizeof(val), false);
+}
+
+/*
+ * On TOC0-fused SoCs (e.g. A523) the BROM can refuse FEL EXECUTE requests.
+ * Clear the SMC exec gate and set the "image verified" mark in the FEL
+ * context in SRAM, so that the BROM runs uploaded code directly.
+ */
+void aw_fel_disable_smc_exec_gate(feldev_handle *dev)
+{
+	soc_info_t *soc_info = dev->soc_info;
+	uint32_t ctx, gate, secure_boot, verified;
+	uint32_t zero = htole32(0);
+
+	if (!soc_info->fel_ctx_ptr_addr)
+		return;
+
+	aw_fel_read(dev, soc_info->fel_ctx_ptr_addr, &ctx, sizeof(ctx));
+	ctx = le32toh(ctx);
+	if (!ctx)
+		return;
+
+	gate = aw_fel_ctx_readl(dev, ctx, FEL_CTX_SMC_EXEC_GATE);
+	secure_boot = aw_fel_ctx_readl(dev, ctx, FEL_CTX_SECURE_BOOT);
+	verified = aw_fel_ctx_readl(dev, ctx, FEL_CTX_IMAGE_VERIFIED);
+	if (gate == 0 && (secure_boot == 0 || verified != 0))
+		return;
+
+	pr_info("Opening BROM FEL execute gate (gate=%u, secure_boot=%u)... ",
+		gate, secure_boot);
+	if (gate != 0)
+		aw_fel_ctx_writel(dev, ctx, FEL_CTX_SMC_EXEC_GATE, 0);
+	if (secure_boot != 0 && verified == 0)
+		aw_fel_ctx_writel(dev, ctx, FEL_CTX_IMAGE_VERIFIED, 1);
+
+	if (aw_fel_ctx_readl(dev, ctx, FEL_CTX_SMC_EXEC_GATE) != 0 ||
+	    (secure_boot != 0 &&
+	     aw_fel_ctx_readl(dev, ctx, FEL_CTX_IMAGE_VERIFIED) == 0))
+		pr_fatal("failed, the FEL context did not change\n");
+
+	/* EXECUTE works now. This write applies the I-cache fix. */
+	aw_fel_write(dev, &zero, soc_info->scratch_addr, sizeof(zero));
+	pr_info("done.\n");
+}
+
+/*
  * Reconstruct the same MMU translation table as used by the A20 BROM.
  * We are basically reverting the changes, introduced in newer SoC
  * variants. This works fine for the SoC variants with the memory
@@ -1580,6 +1654,9 @@ int main(int argc, char **argv)
 	handle = feldev_open(busnum, devnum, AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID);
 
 	handle_secure_boot(handle);
+
+	/* Some SoCs gate FEL execution through SMC when TOC0 fuses are set */
+	aw_fel_disable_smc_exec_gate(handle);
 
 	/* Handle command-style arguments, in order of appearance */
 	while (argc > 1 ) {
