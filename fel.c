@@ -76,6 +76,8 @@ typedef struct image_header {
 #define HEADER_NAME_OFFSET	offsetof(image_header_t, ih_name)
 #define HEADER_SIZE		sizeof(image_header_t)
 
+#define MUSB_POWER_OFFSET	0x40
+
 /*
  * Utility function to determine the image type from a mkimage-compatible
  * header at given buffer (address).
@@ -413,6 +415,86 @@ uint32_t fel_readl(feldev_handle *dev, uint32_t addr)
 void fel_writel(feldev_handle *dev, uint32_t addr, uint32_t val)
 {
 	fel_writel_n(dev, addr, &val, 1);
+}
+
+static feldev_handle *switch_to_high_speed(feldev_handle *dev, const char *sid)
+{
+	char detected_sid[FEL_SID_STR_SIZE];
+
+	if (!dev->usb_full_speed || !dev->soc_info->usb_musb_base ||
+	    !dev->soc_info->fel_endpoint_state_ptr_addr)
+		return dev;
+	if (!sid) {
+		if (!feldev_read_sid_string(dev, detected_sid)) {
+			pr_info("Skipping high-speed switch: no usable SID\n");
+			return dev;
+		}
+		sid = detected_sid;
+	}
+
+	/*
+	 * Prepare records the live endpoint pointers in scratch SRAM without
+	 * modifying FEL state. Apply uses them in the same USB session and
+	 * switches speeds only after both descriptors have been updated.
+	 */
+	struct high_speed_thunk {
+		uint32_t prepare[15], state_ptr;
+		uint32_t endpoints[3]; /* table and its two bulk descriptors */
+		uint32_t power, apply[14];
+	} thunk = {
+		.prepare = {
+			htole32(0xe59f0034), /* ldr   r0, state_ptr       */
+			htole32(0xe5900000), /* ldr   r0, [r0]            */
+			htole32(0xe3500000), /* cmp   r0, #0              */
+			htole32(0x012fff1e), /* bxeq  lr                  */
+			htole32(0xe5900024), /* ldr   r0, [r0, #0x24]     */
+			htole32(0xe3500000), /* cmp   r0, #0              */
+			htole32(0x012fff1e), /* bxeq  lr                  */
+			htole32(0xe5901010), /* ldr   r1, [r0, #0x10]     */
+			htole32(0xe5902020), /* ldr   r2, [r0, #0x20]     */
+			htole32(0xe3510000), /* cmp   r1, #0              */
+			htole32(0x13520000), /* cmpne r2, #0              */
+			htole32(0x012fff1e), /* bxeq  lr                  */
+			htole32(0xe28f3008), /* adr   r3, endpoints       */
+			htole32(0xe8830007), /* stmia r3, {r0-r2}         */
+			htole32(0xe12fff1e), /* bx    lr                  */
+		},
+		.state_ptr = htole32(dev->soc_info->fel_endpoint_state_ptr_addr),
+		.power = htole32(dev->soc_info->usb_musb_base + MUSB_POWER_OFFSET),
+		.apply = {
+			htole32(0xe24fc018), /* adr   ip, endpoints       */
+			htole32(0xe89c000f), /* ldmia ip, {r0-r3}         */
+			htole32(0xe3a0cc02), /* mov   ip, #512            */
+			htole32(0xe580c018), /* str   ip, [r0, #0x18]     */
+			htole32(0xe580c028), /* str   ip, [r0, #0x28]     */
+			htole32(0xe1c1c0b4), /* strh  ip, [r1, #4]        */
+			htole32(0xe1c2c0b4), /* strh  ip, [r2, #4]        */
+			htole32(0xe1d300b0), /* ldrh  r0, [r3]            */
+			htole32(0xe3800020), /* orr   r0, r0, #0x20       */
+			htole32(0xe3c00c01), /* bic   r0, r0, #0x100      */
+			htole32(0xe1c300b0), /* strh  r0, [r3]            */
+			htole32(0xf57ff04f), /* dsb   sy                  */
+			htole32(0xf57ff06f), /* isb   sy                  */
+			htole32(0xe12fff1e), /* bx    lr                  */
+		},
+	};
+	uint32_t scratch = dev->soc_info->scratch_addr, table;
+
+	if (!aw_fel_write(dev, &thunk, scratch, sizeof(thunk)) ||
+	    !aw_fel_execute(dev, scratch) ||
+	    !aw_fel_read(dev, scratch + offsetof(struct high_speed_thunk, endpoints),
+			 &table, sizeof(table)))
+		pr_fatal("Could not inspect FEL bulk endpoints\n");
+	if (!table) {
+		pr_info("Skipping high-speed switch: FEL bulk endpoints unavailable\n");
+		return dev;
+	}
+	pr_info("Switching FEL device %s to high-speed USB\n", sid);
+	dev = feldev_exec_reconnect(dev, scratch + offsetof(struct high_speed_thunk, apply),
+				    sid);
+	if (!dev)
+		pr_fatal("FEL device %s did not return at high speed\n", sid);
+	return dev;
 }
 
 static bool sid_is_zero(const uint32_t sid[4])
@@ -1300,6 +1382,7 @@ void usage(const char *cmd) {
 		"	-h, --help			Print this usage summary and exit\n"
 		"	-v, --verbose			Verbose logging\n"
 		"	-p, --progress			\"write\" transfers show a progress bar\n"
+		"	    --no-high-speed		Disable high-speed USB\n"
 		"	-l, --list			Enumerate all (USB) FEL devices and exit\n"
 		"	-d, --dev bus:devnum		Use specific USB bus and device number\n"
 		"	    --sid SID			Select device by SID key (exact match)\n"
@@ -1353,6 +1436,7 @@ int main(int argc, char **argv)
 	bool pflag_active = false; /* -p switch, causing "write" to output progress */
 	bool device_list = false; /* -l switch, prints device list and exits */
 	bool socs_list = false; /* list all supported SoCs and exit */
+	bool high_speed = true;
 	feldev_handle *handle;
 	int busnum = -1, devnum = -1;
 	char *sid_arg = NULL;
@@ -1368,6 +1452,8 @@ int main(int argc, char **argv)
 			verbose = true;
 		else if (strcmp(argv[1], "--progress") == 0 || strcmp(argv[1], "-p") == 0)
 			pflag_active = true;
+		else if (strcmp(argv[1], "--no-high-speed") == 0)
+			high_speed = false;
 		else if (strcmp(argv[1], "--list") == 0 || strcmp(argv[1], "-l") == 0
 			 || strcmp(argv[1], "list") == 0)
 			device_list = true;
@@ -1429,6 +1515,9 @@ int main(int argc, char **argv)
 	} else {
 		handle = feldev_open(busnum, devnum, AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID);
 	}
+
+	if (high_speed)
+		handle = switch_to_high_speed(handle, sid_arg);
 
 	handle_secure_boot(handle);
 

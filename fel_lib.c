@@ -34,6 +34,8 @@
 
 #define USB_TIMEOUT	10000 /* 10 seconds */
 #define USB_DISCONNECT_TIMEOUT	250 /* 250 milliseconds */
+#define FEL_REENUM_TIMEOUT_MS	5000
+#define FEL_REENUM_RETRY_MS	100
 
 static bool fel_lib_initialized = false;
 
@@ -707,7 +709,7 @@ void fel_format_sid(char *str, const uint32_t sid[4])
 		 sid[0], sid[1], sid[2], sid[3]);
 }
 
-static bool feldev_read_sid_string(feldev_handle *dev, char *str)
+bool feldev_read_sid_string(feldev_handle *dev, char *str)
 {
 	uint32_t sid[4];
 
@@ -797,7 +799,8 @@ static bool usb_device_matches(libusb_device *usb, uint16_t vid, uint16_t pid)
 }
 
 /* Takes ownership of handle. */
-static feldev_handle *feldev_from_usb(libusb_device_handle *handle, bool probing)
+static feldev_handle *feldev_from_usb(libusb_device_handle *handle, bool probing,
+				      uint64_t deadline)
 {
 	feldev_handle *dev = calloc(1, sizeof(*dev));
 	if (!dev || !(dev->usb = calloc(1, sizeof(*dev->usb)))) {
@@ -806,6 +809,8 @@ static feldev_handle *feldev_from_usb(libusb_device_handle *handle, bool probing
 	}
 	dev->usb->handle = handle;
 	dev->usb->probing = probing;
+	dev->usb->deadline = deadline;
+	dev->usb_full_speed = libusb_get_device_speed(libusb_get_device(handle)) == LIBUSB_SPEED_FULL;
 
 	int rc = feldev_claim(dev);
 	if (rc)
@@ -864,7 +869,7 @@ feldev_handle *feldev_open(int busnum, int devnum, uint16_t vendor_id, uint16_t 
 			exit(1);
 		}
 	}
-	return feldev_from_usb(handle, false);
+	return feldev_from_usb(handle, false, 0);
 }
 
 /* close FEL device (optional, dev may be NULL) */
@@ -890,17 +895,30 @@ void feldev_init(void)
 
 void feldev_done(feldev_handle *dev)
 {
+	bool disconnected = dev && dev->disconnected;
+
 	feldev_close(dev);
 	free(dev);
-	if (fel_lib_initialized) {
+	if (fel_lib_initialized && !disconnected) {
 		libusb_exit(NULL);
 		fel_lib_initialized = false;
 	}
 }
 
+/* Ignore devices that were already at high speed before the switch. */
+static bool was_present(libusb_device **before, libusb_device *device)
+{
+	for (; *before; before++)
+		if (libusb_get_bus_number(*before) == libusb_get_bus_number(device) &&
+		    libusb_get_device_address(*before) == libusb_get_device_address(device))
+			return true;
+	return false;
+}
+
 /* Either collect the device list or keep the handle whose SID was verified. */
 static feldev_handle *scan_fel_devices(feldev_list_entry **entries, size_t *count,
-				       const char *sid)
+				       const char *sid, libusb_device **before,
+				       uint64_t deadline)
 {
 	libusb_device **usb;
 	feldev_handle *match = NULL;
@@ -910,8 +928,11 @@ static feldev_handle *scan_fel_devices(feldev_list_entry **entries, size_t *coun
 	if (!fel_lib_initialized)
 		feldev_init();
 	ssize_t n = libusb_get_device_list(NULL, &usb);
-	if (n < 0)
-		usb_error(n, "libusb_get_device_list()", 1);
+	if (n < 0) {
+		if (!before)
+			usb_error(n, "libusb_get_device_list()", 1);
+		return NULL;
+	}
 	if (entries) {
 		*entries = calloc(n + 1, sizeof(**entries)); /* zero-terminated */
 		if (!*entries) {
@@ -923,11 +944,16 @@ static feldev_handle *scan_fel_devices(feldev_list_entry **entries, size_t *coun
 	for (ssize_t i = 0; i < n; i++) {
 		libusb_device_handle *handle;
 
+		if (before && monotonic_ms() >= deadline)
+			break;
 		if (!usb_device_matches(usb[i], AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID))
+			continue;
+		if (before && (libusb_get_device_speed(usb[i]) != LIBUSB_SPEED_HIGH ||
+			       was_present(before, usb[i])))
 			continue;
 		if (libusb_open(usb[i], &handle))
 			continue;
-		feldev_handle *dev = feldev_from_usb(handle, true);
+		feldev_handle *dev = feldev_from_usb(handle, true, deadline);
 		if (!dev)
 			continue;
 
@@ -965,8 +991,15 @@ static feldev_handle *scan_fel_devices(feldev_list_entry **entries, size_t *coun
 	}
 	if (count)
 		*count = devices;
-	if (match)
+	if (match) {
+		if (before && monotonic_ms() >= deadline) {
+			feldev_close(match);
+			free(match);
+			return NULL;
+		}
 		match->usb->probing = false;
+		match->usb->deadline = 0;
+	}
 	return match;
 }
 
@@ -974,11 +1007,46 @@ feldev_list_entry *list_fel_devices(size_t *count)
 {
 	feldev_list_entry *list;
 
-	scan_fel_devices(&list, count, NULL);
+	scan_fel_devices(&list, count, NULL, NULL, 0);
 	return list;
 }
 
 feldev_handle *feldev_open_by_sid(const char *sid)
 {
-	return scan_fel_devices(NULL, NULL, sid);
+	return scan_fel_devices(NULL, NULL, sid, NULL, 0);
+}
+
+/* Consumes dev. Only a new high-speed enumeration can be the switched device. */
+feldev_handle *feldev_exec_reconnect(feldev_handle *dev, uint32_t addr, const char *sid)
+{
+	libusb_device **before;
+	ssize_t n = libusb_get_device_list(NULL, &before);
+	if (n < 0)
+		usb_error(n, "libusb_get_device_list()", 1);
+	size_t kept = 0;
+	for (ssize_t i = 0; i < n; i++) {
+		if (libusb_get_device_speed(before[i]) == LIBUSB_SPEED_HIGH)
+			before[kept++] = before[i];
+		else
+			libusb_unref_device(before[i]);
+	}
+	before[kept] = NULL;
+
+	aw_fel_execute_may_disconnect(dev, addr);
+	feldev_done(dev);
+
+	uint64_t deadline = monotonic_ms() + FEL_REENUM_TIMEOUT_MS;
+	do {
+		dev = scan_fel_devices(NULL, NULL, sid, before, deadline);
+		uint64_t now = monotonic_ms();
+		if (dev || now >= deadline)
+			break;
+		unsigned ms = deadline - now < FEL_REENUM_RETRY_MS ?
+			      deadline - now : FEL_REENUM_RETRY_MS;
+		struct timespec req = { .tv_nsec = ms * 1000000 };
+		nanosleep(&req, NULL);
+	} while (monotonic_ms() < deadline);
+
+	libusb_free_device_list(before, true);
+	return dev;
 }
