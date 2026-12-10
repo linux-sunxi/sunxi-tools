@@ -737,7 +737,7 @@ soc_info_t soc_info_table[] = {
 		.soc_id       = 0x1890, /* Allwinner A523 */
 		.name         = "A523",
 		.spl_addr     = 0x44000,
-		.scratch_addr = 0x45000,
+		.scratch_addr = 0x44C00,
 		.thunk_addr   = 0x40000, .thunk_size = 0x200,
 		.swap_buffers = a523_sram_swap_buffers,
 		.sram_size    = 96 * 1024,
