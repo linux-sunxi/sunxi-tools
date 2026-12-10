@@ -35,6 +35,7 @@ typedef struct {
 	struct aw_fel_version soc_version;
 	soc_name_t soc_name;
 	soc_info_t *soc_info;
+	bool usb_full_speed;
 	bool disconnected;
 } feldev_handle;
 
@@ -58,6 +59,8 @@ void feldev_close(feldev_handle *dev);
 
 feldev_list_entry *list_fel_devices(size_t *count);
 feldev_handle *feldev_open_by_sid(const char *sid);
+feldev_handle *feldev_exec_reconnect(feldev_handle *dev, uint32_t addr, const char *sid);
+bool feldev_read_sid_string(feldev_handle *dev, char *str);
 void fel_format_sid(char *str, const uint32_t sid[4]);
 
 /* FEL functions */
