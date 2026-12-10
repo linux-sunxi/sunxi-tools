@@ -415,9 +415,15 @@ void fel_writel(feldev_handle *dev, uint32_t addr, uint32_t val)
 	fel_writel_n(dev, addr, &val, 1);
 }
 
+static bool sid_is_zero(const uint32_t sid[4])
+{
+	return !(sid[0] | sid[1] | sid[2] | sid[3]);
+}
+
 void aw_fel_print_sid(feldev_handle *dev, bool force_workaround)
 {
 	uint32_t key[4];
+	char sid[FEL_SID_STR_SIZE];
 	soc_info_t *soc_info = dev->soc_info;
 
 	if (!soc_info->sid_base) {
@@ -433,11 +439,11 @@ void aw_fel_print_sid(feldev_handle *dev, bool force_workaround)
 		pr_info("SID key (e-fuses) at 0x%08X\n",
 			soc_info->sid_base + soc_info->sid_offset);
 	}
-	fel_read_sid(dev, key, 0, sizeof(key), force_workaround);
+	if (fel_read_sid(dev, key, 0, sizeof(key), force_workaround) < 0)
+		pr_fatal("Cannot read SID for %s\n", dev->soc_name);
 
-	/* output SID in "xxxxxxxx:xxxxxxxx:xxxxxxxx:xxxxxxxx" format */
-	for (unsigned i = 0; i <= 3; i++)
-		printf("%08x%c", key[i], i < 3 ? ':' : '\n');
+	fel_format_sid(sid, key);
+	puts(sid);
 }
 
 void aw_fel_dump_sid(feldev_handle *dev)
@@ -1201,7 +1207,7 @@ void aw_rmr_request(feldev_handle *dev, uint32_t entry_point, bool aarch64)
 	pr_info("Store entry point 0x%08X to RVBAR 0x%08X, "
 		"and request warm reset with RMR mode %u...",
 		entry_point, rvbar_reg, rmr_mode);
-	aw_fel_execute(dev, soc_info->scratch_addr);
+	aw_fel_execute_may_disconnect(dev, soc_info->scratch_addr);
 	pr_info(" done.\n");
 }
 
@@ -1266,15 +1272,17 @@ static void felusb_list_devices(void)
 {
 	size_t devices; /* FEL device count */
 	feldev_list_entry *list, *entry;
+	char sid[FEL_SID_STR_SIZE];
 
 	list = list_fel_devices(&devices);
 	for (entry = list; entry->soc_version.soc_id; entry++) {
 		printf("USB device %03d:%03d   Allwinner %-8s",
 			entry->busnum, entry->devnum, entry->soc_name);
 		/* output SID only if non-zero */
-		if (entry->SID[0] | entry->SID[1] | entry->SID[2] | entry->SID[3])
-			printf("%08x:%08x:%08x:%08x",
-			       entry->SID[0], entry->SID[1], entry->SID[2], entry->SID[3]);
+		if (!sid_is_zero(entry->SID)) {
+			fel_format_sid(sid, entry->SID);
+			printf("%s", sid);
+		}
 		putchar('\n');
 	}
 	free(list);
@@ -1284,24 +1292,6 @@ static void felusb_list_devices(void)
 
 	feldev_done(NULL);
 	exit(devices > 0 ? EXIT_SUCCESS : EXIT_FAILURE);
-}
-
-static void select_by_sid(const char *sid_arg, int *busnum, int *devnum)
-{
-	char sid[36];
-	feldev_list_entry *list, *entry;
-
-	list = list_fel_devices(NULL);
-	for (entry = list; entry->soc_version.soc_id; entry++) {
-		snprintf(sid, sizeof(sid), "%08x:%08x:%08x:%08x",
-			entry->SID[0], entry->SID[1], entry->SID[2], entry->SID[3]);
-		if (strcmp(sid, sid_arg) == 0) {
-			*busnum = entry->busnum;
-			*devnum = entry->devnum;
-			break;
-		}
-	}
-	free(list);
 }
 
 void usage(const char *cmd) {
@@ -1431,19 +1421,14 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (sid_arg) {
-		/* try to set busnum and devnum according to "--sid" option */
-		select_by_sid(sid_arg, &busnum, &devnum);
-		if (busnum < 0 || devnum <= 0)
+		handle = feldev_open_by_sid(sid_arg);
+		if (!handle)
 			pr_fatal("No matching FEL device found for SID '%s'\n",
 				 sid_arg);
-		pr_info("Selecting FEL device %03d:%03d by SID\n", busnum, devnum);
+		pr_info("Selecting FEL device by SID %s\n", sid_arg);
+	} else {
+		handle = feldev_open(busnum, devnum, AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID);
 	}
-
-	/*
-	 * Open FEL device - either specified by busnum:devnum, or
-	 * the first one matching the given USB vendor/procduct ID.
-	 */
-	handle = feldev_open(busnum, devnum, AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID);
 
 	handle_secure_boot(handle);
 
@@ -1569,7 +1554,7 @@ int main(int argc, char **argv)
 		if (enter_in_aarch64)
 			aw_rmr_request(handle, uboot_entry, true);
 		else
-			aw_fel_execute(handle, uboot_entry);
+			aw_fel_execute_may_disconnect(handle, uboot_entry);
 	}
 
 	feldev_done(handle);
