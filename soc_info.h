@@ -90,6 +90,8 @@ enum soc_flags {
 	NEEDS_ICACHE_FIX	= BIT(2),
 	H6_STYLE_CLOCKS		= BIT(3),
 	GPIO_NCAT2		= BIT(4),
+	/* The BROM FEL status block reports refused requests (A523) */
+	FEL_STATUS_VALID	= BIT(5),
 };
 
 #define FLAGS_NCAT2		(GPIO_NCAT2 | H6_STYLE_CLOCKS)
@@ -106,6 +108,7 @@ enum soc_flags {
 #define SUN4I_SPI_BASE		0x01c05000
 #define SUN6I_SPI_BASE		0x01c68000
 #define H6_SPI_BASE		0x05010000
+#define A523_SPI_BASE		0x04025000
 
 #define SUNIV_GPC_SPI0		2
 #define SUNXI_GPC_SPI0		3
@@ -167,6 +170,13 @@ typedef struct {
 	enum secure_boot_workaround	sec_boot_wa;
 	/* A secure-only memory address with non-zero content */
 	uint32_t           sec_mem_addr;
+	/* SRAM address that holds the pointer to the BROM FEL context.
+	 * The context holds the flags that gate FEL EXECUTE on TOC0-fused
+	 * SoCs, see aw_fel_disable_smc_exec_gate(). */
+	uint32_t           fel_ctx_ptr_addr;
+	/* Max bytes per FEL read/write request; 0 = unlimited (default).
+	 * This is a host-side chunk size. It is not a BROM limit. */
+	uint32_t           max_fel_write;
 	uint32_t           sram_size;	/* Usable contiguous SRAM at spl_addr */
 	sram_swap_buffers *swap_buffers;
 	uint32_t           gpio_base;
