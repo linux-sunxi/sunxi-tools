@@ -168,6 +168,9 @@ typedef struct {
 	enum secure_boot_workaround	sec_boot_wa;
 	/* A secure-only memory address with non-zero content */
 	uint32_t           sec_mem_addr;
+	/* Max bytes per FEL read/write request; 0 = unlimited (default).
+	 * This is a host-side chunk size. It is not a BROM limit. */
+	uint32_t           max_fel_write;
 	uint32_t           sram_size;	/* Usable contiguous SRAM at spl_addr */
 	sram_swap_buffers *swap_buffers;
 	uint32_t           gpio_base;

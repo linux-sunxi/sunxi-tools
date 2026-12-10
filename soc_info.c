@@ -745,6 +745,7 @@ soc_info_t soc_info_table[] = {
 		.sid_offset   = 0x200,
 		.sid_sections = generic_2k_sid_maps,
 		.rvbar_reg    = 0x08000040,
+		.max_fel_write = 4096,
 		.watchdog     = &wd_a523_compat,
 		.gpio_base    = V853_PIO_BASE,
 		.ccu_base     = R329_CCM_BASE,

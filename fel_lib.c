@@ -209,20 +209,54 @@ static void aw_fel_get_version(feldev_handle *dev, struct aw_fel_version *buf)
 /* AW_FEL_1_READ request */
 void aw_fel_read(feldev_handle *dev, uint32_t offset, void *buf, size_t len)
 {
-	aw_send_fel_request(dev, AW_FEL_1_READ, offset, len);
-	aw_usb_read(dev, buf, len);
-	aw_read_fel_status(dev);
+	size_t max = dev->soc_info->max_fel_write;
+
+	if (!max) {
+		aw_send_fel_request(dev, AW_FEL_1_READ, offset, len);
+		aw_usb_read(dev, buf, len);
+		aw_read_fel_status(dev);
+		return;
+	}
+
+	while (len > 0) {
+		size_t chunk = len < max ? len : max;
+		aw_send_fel_request(dev, AW_FEL_1_READ, offset, chunk);
+		aw_usb_read(dev, buf, chunk);
+		aw_read_fel_status(dev);
+		buf += chunk;
+		offset += chunk;
+		len -= chunk;
+	}
 }
 
-/* AW_FEL_1_WRITE request */
-static void aw_fel_write_raw(feldev_handle *dev, const void *buf, uint32_t offset, size_t len)
+/* AW_FEL_1_WRITE request (single chunk) */
+static void aw_fel_write_chunk(feldev_handle *dev, const void *buf, uint32_t offset, size_t len)
 {
-	if (len == 0)
-		return;
-
 	aw_send_fel_request(dev, AW_FEL_1_WRITE, offset, len);
 	aw_usb_write(dev, buf, len, false);
 	aw_read_fel_status(dev);
+}
+
+/* AW_FEL_1_WRITE request — splits into max_fel_write chunks if needed */
+static void aw_fel_write_raw(feldev_handle *dev, const void *buf, uint32_t offset, size_t len)
+{
+	size_t max = dev->soc_info->max_fel_write;
+
+	if (len == 0)
+		return;
+
+	if (!max) {
+		aw_fel_write_chunk(dev, buf, offset, len);
+		return;
+	}
+
+	while (len > 0) {
+		size_t chunk = len < max ? len : max;
+		aw_fel_write_chunk(dev, buf, offset, chunk);
+		buf += chunk;
+		offset += chunk;
+		len -= chunk;
+	}
 }
 
 /* AW_FEL_1_EXEC request */
@@ -268,12 +302,29 @@ void aw_fel_write(feldev_handle *dev, const void *buf, uint32_t offset, size_t l
 void aw_fel_write_buffer(feldev_handle *dev, const void *buf, uint32_t offset,
 			 size_t len, bool progress)
 {
+	size_t max = dev->soc_info ? dev->soc_info->max_fel_write : 0;
+
 	if (len == 0)
 		return;
 
-	aw_send_fel_request(dev, AW_FEL_1_WRITE, offset, len);
-	aw_usb_write(dev, buf, len, progress);
-	aw_read_fel_status(dev);
+	if (!max) {
+		aw_send_fel_request(dev, AW_FEL_1_WRITE, offset, len);
+		aw_usb_write(dev, buf, len, progress);
+		aw_read_fel_status(dev);
+		return;
+	}
+
+	while (len > 0) {
+		size_t chunk = len < max ? len : max;
+		aw_send_fel_request(dev, AW_FEL_1_WRITE, offset, chunk);
+		aw_usb_write(dev, buf, chunk, false);
+		aw_read_fel_status(dev);
+		buf += chunk;
+		offset += chunk;
+		len -= chunk;
+		if (progress)
+			progress_update(chunk);
+	}
 }
 
 /*
