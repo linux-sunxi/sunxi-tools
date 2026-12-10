@@ -90,6 +90,8 @@ enum soc_flags {
 	NEEDS_ICACHE_FIX	= BIT(2),
 	H6_STYLE_CLOCKS		= BIT(3),
 	GPIO_NCAT2		= BIT(4),
+	/* The BROM FEL status block reports refused requests (A523) */
+	FEL_STATUS_VALID	= BIT(5),
 };
 
 #define FLAGS_NCAT2		(GPIO_NCAT2 | H6_STYLE_CLOCKS)
