@@ -1263,14 +1263,26 @@ void aw_rmr_request(feldev_handle *dev, uint32_t entry_point, bool aarch64)
 	}
 
 	uint32_t rmr_mode = (1 << 1) | (aarch64 ? 1 : 0); /* RR, AA64 flag */
+	uint32_t usb_power = soc_info->usb_musb_base ?
+			     soc_info->usb_musb_base + MUSB_POWER_OFFSET : 0;
+
 	uint32_t arm_code[] = {
-		htole32(0xe59f0028), /* ldr        r0, [rvbar_reg]          */
-		htole32(0xe59f1028), /* ldr        r1, [entry_point]        */
+		htole32(0xe59f0048), /* ldr        r0, [rvbar_reg]          */
+		htole32(0xe59f1048), /* ldr        r1, [entry_point]        */
 		htole32(0xe5801000), /* str        r1, [r0]                 */
 		htole32(0xf57ff04f), /* dsb        sy                       */
 		htole32(0xf57ff06f), /* isb        sy                       */
 
-		htole32(0xe59f101c), /* ldr        r1, [rmr_mode]           */
+		htole32(0xe59f003c), /* ldr        r0, [usb_power]          */
+		htole32(0xe3500000), /* cmp        r0, #0                   */
+		htole32(0x0a000004), /* beq        rmr_request              */
+		htole32(0xe5d01000), /* ldrb       r1, [r0]                 */
+		htole32(0xe3c11040), /* bic        r1, r1, #0x40            */
+		htole32(0xe5c01000), /* strb       r1, [r0]                 */
+		htole32(0xf57ff04f), /* dsb        sy                       */
+		htole32(0xf57ff06f), /* isb        sy                       */
+
+		htole32(0xe59f1020), /* ldr        r1, [rmr_mode]           */
 		htole32(0xee1c0f50), /* mrc        15, 0, r0, cr12, cr0, {2}*/
 		htole32(0xe1800001), /* orr        r0, r0, r1               */
 		htole32(0xee0c0f50), /* mcr        15, 0, r0, cr12, cr0, {2}*/
@@ -1281,6 +1293,7 @@ void aw_rmr_request(feldev_handle *dev, uint32_t entry_point, bool aarch64)
 
 		htole32(rvbar_reg),
 		htole32(entry_point),
+		htole32(usb_power),
 		htole32(rmr_mode)
 	};
 	/* scratch buffer setup: transfers ARM code and parameter values */
