@@ -76,6 +76,8 @@ typedef struct image_header {
 #define HEADER_NAME_OFFSET	offsetof(image_header_t, ih_name)
 #define HEADER_SIZE		sizeof(image_header_t)
 
+#define MUSB_POWER_OFFSET	0x40
+
 /*
  * Utility function to determine the image type from a mkimage-compatible
  * header at given buffer (address).
@@ -415,9 +417,95 @@ void fel_writel(feldev_handle *dev, uint32_t addr, uint32_t val)
 	fel_writel_n(dev, addr, &val, 1);
 }
 
+static feldev_handle *switch_to_high_speed(feldev_handle *dev, const char *sid)
+{
+	char detected_sid[FEL_SID_STR_SIZE];
+
+	if (!dev->usb_full_speed || !dev->soc_info->usb_musb_base ||
+	    !dev->soc_info->fel_endpoint_state_ptr_addr)
+		return dev;
+	if (!sid) {
+		if (!feldev_read_sid_string(dev, detected_sid)) {
+			pr_info("Skipping high-speed switch: no usable SID\n");
+			return dev;
+		}
+		sid = detected_sid;
+	}
+
+	/*
+	 * Prepare records the live endpoint pointers in scratch SRAM without
+	 * modifying FEL state. Apply uses them in the same USB session and
+	 * switches speeds only after both descriptors have been updated.
+	 */
+	struct high_speed_thunk {
+		uint32_t prepare[15], state_ptr;
+		uint32_t endpoints[3]; /* table and its two bulk descriptors */
+		uint32_t power, apply[14];
+	} thunk = {
+		.prepare = {
+			htole32(0xe59f0034), /* ldr   r0, state_ptr       */
+			htole32(0xe5900000), /* ldr   r0, [r0]            */
+			htole32(0xe3500000), /* cmp   r0, #0              */
+			htole32(0x012fff1e), /* bxeq  lr                  */
+			htole32(0xe5900024), /* ldr   r0, [r0, #0x24]     */
+			htole32(0xe3500000), /* cmp   r0, #0              */
+			htole32(0x012fff1e), /* bxeq  lr                  */
+			htole32(0xe5901010), /* ldr   r1, [r0, #0x10]     */
+			htole32(0xe5902020), /* ldr   r2, [r0, #0x20]     */
+			htole32(0xe3510000), /* cmp   r1, #0              */
+			htole32(0x13520000), /* cmpne r2, #0              */
+			htole32(0x012fff1e), /* bxeq  lr                  */
+			htole32(0xe28f3008), /* adr   r3, endpoints       */
+			htole32(0xe8830007), /* stmia r3, {r0-r2}         */
+			htole32(0xe12fff1e), /* bx    lr                  */
+		},
+		.state_ptr = htole32(dev->soc_info->fel_endpoint_state_ptr_addr),
+		.power = htole32(dev->soc_info->usb_musb_base + MUSB_POWER_OFFSET),
+		.apply = {
+			htole32(0xe24fc018), /* adr   ip, endpoints       */
+			htole32(0xe89c000f), /* ldmia ip, {r0-r3}         */
+			htole32(0xe3a0cc02), /* mov   ip, #512            */
+			htole32(0xe580c018), /* str   ip, [r0, #0x18]     */
+			htole32(0xe580c028), /* str   ip, [r0, #0x28]     */
+			htole32(0xe1c1c0b4), /* strh  ip, [r1, #4]        */
+			htole32(0xe1c2c0b4), /* strh  ip, [r2, #4]        */
+			htole32(0xe1d300b0), /* ldrh  r0, [r3]            */
+			htole32(0xe3800020), /* orr   r0, r0, #0x20       */
+			htole32(0xe3c00c01), /* bic   r0, r0, #0x100      */
+			htole32(0xe1c300b0), /* strh  r0, [r3]            */
+			htole32(0xf57ff04f), /* dsb   sy                  */
+			htole32(0xf57ff06f), /* isb   sy                  */
+			htole32(0xe12fff1e), /* bx    lr                  */
+		},
+	};
+	uint32_t scratch = dev->soc_info->scratch_addr, table;
+
+	if (!aw_fel_write(dev, &thunk, scratch, sizeof(thunk)) ||
+	    !aw_fel_execute(dev, scratch) ||
+	    !aw_fel_read(dev, scratch + offsetof(struct high_speed_thunk, endpoints),
+			 &table, sizeof(table)))
+		pr_fatal("Could not inspect FEL bulk endpoints\n");
+	if (!table) {
+		pr_info("Skipping high-speed switch: FEL bulk endpoints unavailable\n");
+		return dev;
+	}
+	pr_info("Switching FEL device %s to high-speed USB\n", sid);
+	dev = feldev_exec_reconnect(dev, scratch + offsetof(struct high_speed_thunk, apply),
+				    sid);
+	if (!dev)
+		pr_fatal("FEL device %s did not return at high speed\n", sid);
+	return dev;
+}
+
+static bool sid_is_zero(const uint32_t sid[4])
+{
+	return !(sid[0] | sid[1] | sid[2] | sid[3]);
+}
+
 void aw_fel_print_sid(feldev_handle *dev, bool force_workaround)
 {
 	uint32_t key[4];
+	char sid[FEL_SID_STR_SIZE];
 	soc_info_t *soc_info = dev->soc_info;
 
 	if (!soc_info->sid_base) {
@@ -433,11 +521,11 @@ void aw_fel_print_sid(feldev_handle *dev, bool force_workaround)
 		pr_info("SID key (e-fuses) at 0x%08X\n",
 			soc_info->sid_base + soc_info->sid_offset);
 	}
-	fel_read_sid(dev, key, 0, sizeof(key), force_workaround);
+	if (fel_read_sid(dev, key, 0, sizeof(key), force_workaround) < 0)
+		pr_fatal("Cannot read SID for %s\n", dev->soc_name);
 
-	/* output SID in "xxxxxxxx:xxxxxxxx:xxxxxxxx:xxxxxxxx" format */
-	for (unsigned i = 0; i <= 3; i++)
-		printf("%08x%c", key[i], i < 3 ? ':' : '\n');
+	fel_format_sid(sid, key);
+	puts(sid);
 }
 
 void aw_fel_dump_sid(feldev_handle *dev)
@@ -1175,14 +1263,26 @@ void aw_rmr_request(feldev_handle *dev, uint32_t entry_point, bool aarch64)
 	}
 
 	uint32_t rmr_mode = (1 << 1) | (aarch64 ? 1 : 0); /* RR, AA64 flag */
+	uint32_t usb_power = soc_info->usb_musb_base ?
+			     soc_info->usb_musb_base + MUSB_POWER_OFFSET : 0;
+
 	uint32_t arm_code[] = {
-		htole32(0xe59f0028), /* ldr        r0, [rvbar_reg]          */
-		htole32(0xe59f1028), /* ldr        r1, [entry_point]        */
+		htole32(0xe59f0048), /* ldr        r0, [rvbar_reg]          */
+		htole32(0xe59f1048), /* ldr        r1, [entry_point]        */
 		htole32(0xe5801000), /* str        r1, [r0]                 */
 		htole32(0xf57ff04f), /* dsb        sy                       */
 		htole32(0xf57ff06f), /* isb        sy                       */
 
-		htole32(0xe59f101c), /* ldr        r1, [rmr_mode]           */
+		htole32(0xe59f003c), /* ldr        r0, [usb_power]          */
+		htole32(0xe3500000), /* cmp        r0, #0                   */
+		htole32(0x0a000004), /* beq        rmr_request              */
+		htole32(0xe5d01000), /* ldrb       r1, [r0]                 */
+		htole32(0xe3c11040), /* bic        r1, r1, #0x40            */
+		htole32(0xe5c01000), /* strb       r1, [r0]                 */
+		htole32(0xf57ff04f), /* dsb        sy                       */
+		htole32(0xf57ff06f), /* isb        sy                       */
+
+		htole32(0xe59f1020), /* ldr        r1, [rmr_mode]           */
 		htole32(0xee1c0f50), /* mrc        15, 0, r0, cr12, cr0, {2}*/
 		htole32(0xe1800001), /* orr        r0, r0, r1               */
 		htole32(0xee0c0f50), /* mcr        15, 0, r0, cr12, cr0, {2}*/
@@ -1193,6 +1293,7 @@ void aw_rmr_request(feldev_handle *dev, uint32_t entry_point, bool aarch64)
 
 		htole32(rvbar_reg),
 		htole32(entry_point),
+		htole32(usb_power),
 		htole32(rmr_mode)
 	};
 	/* scratch buffer setup: transfers ARM code and parameter values */
@@ -1201,7 +1302,7 @@ void aw_rmr_request(feldev_handle *dev, uint32_t entry_point, bool aarch64)
 	pr_info("Store entry point 0x%08X to RVBAR 0x%08X, "
 		"and request warm reset with RMR mode %u...",
 		entry_point, rvbar_reg, rmr_mode);
-	aw_fel_execute(dev, soc_info->scratch_addr);
+	aw_fel_execute_may_disconnect(dev, soc_info->scratch_addr);
 	pr_info(" done.\n");
 }
 
@@ -1266,15 +1367,17 @@ static void felusb_list_devices(void)
 {
 	size_t devices; /* FEL device count */
 	feldev_list_entry *list, *entry;
+	char sid[FEL_SID_STR_SIZE];
 
 	list = list_fel_devices(&devices);
 	for (entry = list; entry->soc_version.soc_id; entry++) {
 		printf("USB device %03d:%03d   Allwinner %-8s",
 			entry->busnum, entry->devnum, entry->soc_name);
 		/* output SID only if non-zero */
-		if (entry->SID[0] | entry->SID[1] | entry->SID[2] | entry->SID[3])
-			printf("%08x:%08x:%08x:%08x",
-			       entry->SID[0], entry->SID[1], entry->SID[2], entry->SID[3]);
+		if (!sid_is_zero(entry->SID)) {
+			fel_format_sid(sid, entry->SID);
+			printf("%s", sid);
+		}
 		putchar('\n');
 	}
 	free(list);
@@ -1286,30 +1389,13 @@ static void felusb_list_devices(void)
 	exit(devices > 0 ? EXIT_SUCCESS : EXIT_FAILURE);
 }
 
-static void select_by_sid(const char *sid_arg, int *busnum, int *devnum)
-{
-	char sid[36];
-	feldev_list_entry *list, *entry;
-
-	list = list_fel_devices(NULL);
-	for (entry = list; entry->soc_version.soc_id; entry++) {
-		snprintf(sid, sizeof(sid), "%08x:%08x:%08x:%08x",
-			entry->SID[0], entry->SID[1], entry->SID[2], entry->SID[3]);
-		if (strcmp(sid, sid_arg) == 0) {
-			*busnum = entry->busnum;
-			*devnum = entry->devnum;
-			break;
-		}
-	}
-	free(list);
-}
-
 void usage(const char *cmd) {
 	puts("sunxi-fel " VERSION "\n");
 	printf("Usage: %s [options] command arguments... [command...]\n"
 		"	-h, --help			Print this usage summary and exit\n"
 		"	-v, --verbose			Verbose logging\n"
 		"	-p, --progress			\"write\" transfers show a progress bar\n"
+		"	    --no-high-speed		Disable high-speed USB\n"
 		"	-l, --list			Enumerate all (USB) FEL devices and exit\n"
 		"	-d, --dev bus:devnum		Use specific USB bus and device number\n"
 		"	    --sid SID			Select device by SID key (exact match)\n"
@@ -1363,6 +1449,7 @@ int main(int argc, char **argv)
 	bool pflag_active = false; /* -p switch, causing "write" to output progress */
 	bool device_list = false; /* -l switch, prints device list and exits */
 	bool socs_list = false; /* list all supported SoCs and exit */
+	bool high_speed = true;
 	feldev_handle *handle;
 	int busnum = -1, devnum = -1;
 	char *sid_arg = NULL;
@@ -1378,6 +1465,8 @@ int main(int argc, char **argv)
 			verbose = true;
 		else if (strcmp(argv[1], "--progress") == 0 || strcmp(argv[1], "-p") == 0)
 			pflag_active = true;
+		else if (strcmp(argv[1], "--no-high-speed") == 0)
+			high_speed = false;
 		else if (strcmp(argv[1], "--list") == 0 || strcmp(argv[1], "-l") == 0
 			 || strcmp(argv[1], "list") == 0)
 			device_list = true;
@@ -1431,19 +1520,17 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (sid_arg) {
-		/* try to set busnum and devnum according to "--sid" option */
-		select_by_sid(sid_arg, &busnum, &devnum);
-		if (busnum < 0 || devnum <= 0)
+		handle = feldev_open_by_sid(sid_arg);
+		if (!handle)
 			pr_fatal("No matching FEL device found for SID '%s'\n",
 				 sid_arg);
-		pr_info("Selecting FEL device %03d:%03d by SID\n", busnum, devnum);
+		pr_info("Selecting FEL device by SID %s\n", sid_arg);
+	} else {
+		handle = feldev_open(busnum, devnum, AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID);
 	}
 
-	/*
-	 * Open FEL device - either specified by busnum:devnum, or
-	 * the first one matching the given USB vendor/procduct ID.
-	 */
-	handle = feldev_open(busnum, devnum, AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID);
+	if (high_speed)
+		handle = switch_to_high_speed(handle, sid_arg);
 
 	handle_secure_boot(handle);
 
@@ -1569,7 +1656,7 @@ int main(int argc, char **argv)
 		if (enter_in_aarch64)
 			aw_rmr_request(handle, uboot_entry, true);
 		else
-			aw_fel_execute(handle, uboot_entry);
+			aw_fel_execute_may_disconnect(handle, uboot_entry);
 	}
 
 	feldev_done(handle);

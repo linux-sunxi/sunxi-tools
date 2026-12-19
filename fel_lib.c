@@ -30,8 +30,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define USB_TIMEOUT	10000 /* 10 seconds */
+#define USB_DISCONNECT_TIMEOUT	250 /* 250 milliseconds */
+#define FEL_REENUM_TIMEOUT_MS	5000
+#define FEL_REENUM_RETRY_MS	100
 
 static bool fel_lib_initialized = false;
 
@@ -41,6 +45,8 @@ struct _felusb_handle {
 	int endpoint_out, endpoint_in;
 	bool iface_detached;
 	bool icache_hacked;
+	bool probing;
+	uint64_t deadline; /* monotonic milliseconds; zero for no overall deadline */
 };
 
 /* a helper function to report libusb errors */
@@ -71,7 +77,56 @@ static void usb_error(int rc, const char *caption, int exitcode)
  */
 static const int AW_USB_MAX_BULK_SEND = 512 * 1024; /* 512 KiB per bulk request */
 
-static void usb_bulk_send(libusb_device_handle *usb, int ep, const void *data,
+static uint64_t monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		perror("clock_gettime");
+		exit(1);
+	}
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static bool is_disconnect_error(int rc)
+{
+	return rc == LIBUSB_ERROR_IO || rc == LIBUSB_ERROR_NO_DEVICE ||
+	       rc == LIBUSB_ERROR_NOT_FOUND || rc == LIBUSB_ERROR_TIMEOUT ||
+	       rc == LIBUSB_ERROR_OVERFLOW || rc == LIBUSB_ERROR_PIPE;
+}
+
+static bool transfer_error(feldev_handle *dev, int rc, const char *where)
+{
+	if (!dev->usb->probing && !(dev->disconnected && is_disconnect_error(rc)))
+		usb_error(rc, where, 2);
+	return false;
+}
+
+/* Return bytes transferred, or zero on a recoverable probe/disconnect error. */
+static int bulk_transfer(feldev_handle *dev, int ep, void *data, int length, bool exact)
+{
+	unsigned timeout = USB_TIMEOUT;
+	int done;
+
+	if (dev->usb->deadline) {
+		uint64_t now = monotonic_ms();
+		if (now >= dev->usb->deadline)
+			return 0;
+		uint64_t left = dev->usb->deadline - now;
+		timeout = left < USB_DISCONNECT_TIMEOUT ? left : USB_DISCONNECT_TIMEOUT;
+	}
+	int rc = libusb_bulk_transfer(dev->usb->handle, ep, data, length, &done, timeout);
+	if (rc)
+		return transfer_error(dev, rc, "libusb_bulk_transfer()");
+	/* The device can disconnect partway through an EXEC reply. */
+	if (dev->disconnected && ep == dev->usb->endpoint_in && done < length)
+		return 0;
+	if (!done || ((exact || dev->usb->probing || dev->disconnected) && done != length))
+		return transfer_error(dev, LIBUSB_ERROR_OTHER, "short USB transfer");
+	return done;
+}
+
+static bool usb_bulk_send(feldev_handle *dev, int ep, const void *data,
 			  size_t length, bool progress)
 {
 	/*
@@ -83,33 +138,33 @@ static void usb_bulk_send(libusb_device_handle *usb, int ep, const void *data,
 	size_t max_chunk = progress ? 128 * 1024 : AW_USB_MAX_BULK_SEND;
 
 	size_t chunk;
-	int rc, sent;
+	int sent;
 	while (length > 0) {
 		chunk = length < max_chunk ? length : max_chunk;
-		rc = libusb_bulk_transfer(usb, ep, (void *)data, chunk,
-					  &sent, USB_TIMEOUT);
-		if (rc != 0)
-			usb_error(rc, "usb_bulk_send()", 2);
+		sent = bulk_transfer(dev, ep, (void *)data, chunk, false);
+		if (!sent)
+			return false;
 		length -= sent;
 		data += sent;
 
 		if (progress)
 			progress_update(sent); /* notification after each chunk */
 	}
+	return true;
 }
 
-static void usb_bulk_recv(libusb_device_handle *usb, int ep, void *data,
+static bool usb_bulk_recv(feldev_handle *dev, int ep, void *data,
 			  int length)
 {
-	int rc, recv;
+	int recv;
 	while (length > 0) {
-		rc = libusb_bulk_transfer(usb, ep, data, length,
-					  &recv, USB_TIMEOUT);
-		if (rc != 0)
-			usb_error(rc, "usb_bulk_recv()", 2);
+		recv = bulk_transfer(dev, ep, data, length, false);
+		if (!recv)
+			return false;
 		length -= recv;
 		data += recv;
 	}
+	return true;
 }
 
 struct aw_usb_request {
@@ -137,7 +192,7 @@ struct aw_fel_request {
 #define AW_FEL_1_EXEC	0x102
 #define AW_FEL_1_READ	0x103
 
-static void aw_send_usb_request(feldev_handle *dev, int type, int length)
+static bool aw_send_usb_request(feldev_handle *dev, int type, int length)
 {
 	struct aw_usb_request req = {
 		.signature = "AWUC",
@@ -146,35 +201,28 @@ static void aw_send_usb_request(feldev_handle *dev, int type, int length)
 		.unknown1 = htole32(0x0c000000)
 	};
 	req.length2 = req.length;
-	usb_bulk_send(dev->usb->handle, dev->usb->endpoint_out,
-		      &req, sizeof(req), false);
+	return bulk_transfer(dev, dev->usb->endpoint_out, &req, sizeof(req), true) != 0;
 }
 
-static void aw_read_usb_response(feldev_handle *dev)
+static bool aw_read_usb_response(feldev_handle *dev)
 {
 	char buf[13];
-	usb_bulk_recv(dev->usb->handle, dev->usb->endpoint_in,
-		      buf, sizeof(buf));
-	assert(strcmp(buf, "AWUS") == 0);
+
+	if (!usb_bulk_recv(dev, dev->usb->endpoint_in, buf, sizeof(buf)))
+		return false;
+	if (memcmp(buf, "AWUS", 4))
+		return transfer_error(dev, LIBUSB_ERROR_OTHER, "Invalid AWUS response");
+	return true;
 }
 
-static void aw_usb_write(feldev_handle *dev, const void *data, size_t len,
-			 bool progress)
+static bool aw_usb_read(feldev_handle *dev, void *data, size_t len)
 {
-	aw_send_usb_request(dev, AW_USB_WRITE, len);
-	usb_bulk_send(dev->usb->handle, dev->usb->endpoint_out,
-		      data, len, progress);
-	aw_read_usb_response(dev);
+	return aw_send_usb_request(dev, AW_USB_READ, len) &&
+	       usb_bulk_recv(dev, dev->usb->endpoint_in, data, len) &&
+	       aw_read_usb_response(dev);
 }
 
-static void aw_usb_read(feldev_handle *dev, void *data, size_t len)
-{
-	aw_send_usb_request(dev, AW_USB_READ, len);
-	usb_bulk_recv(dev->usb->handle, dev->usb->endpoint_in, data, len);
-	aw_read_usb_response(dev);
-}
-
-static void aw_send_fel_request(feldev_handle *dev, int type,
+static bool aw_send_fel_payload(feldev_handle *dev, int type,
 				uint32_t addr, uint32_t length)
 {
 	struct aw_fel_request req = {
@@ -182,57 +230,76 @@ static void aw_send_fel_request(feldev_handle *dev, int type,
 		.address = htole32(addr),
 		.length = htole32(length)
 	};
-	aw_usb_write(dev, &req, sizeof(req), false);
+
+	return aw_send_usb_request(dev, AW_USB_WRITE, sizeof(req)) &&
+	       bulk_transfer(dev, dev->usb->endpoint_out, &req, sizeof(req), true);
 }
 
-static void aw_read_fel_status(feldev_handle *dev)
+static bool aw_send_fel_request(feldev_handle *dev, int type,
+				uint32_t addr, uint32_t length)
+{
+	return aw_send_fel_payload(dev, type, addr, length) && aw_read_usb_response(dev);
+}
+
+static bool aw_read_fel_status(feldev_handle *dev)
 {
 	char buf[8];
-	aw_usb_read(dev, buf, sizeof(buf));
+
+	return aw_usb_read(dev, buf, sizeof(buf));
 }
 
 /* AW_FEL_VERSION request */
-static void aw_fel_get_version(feldev_handle *dev, struct aw_fel_version *buf)
+static bool aw_fel_get_version(feldev_handle *dev, struct aw_fel_version *buf)
 {
-	aw_send_fel_request(dev, AW_FEL_VERSION, 0, 0);
-	aw_usb_read(dev, buf, sizeof(*buf));
-	aw_read_fel_status(dev);
-
+	if (!aw_send_fel_request(dev, AW_FEL_VERSION, 0, 0) ||
+	    !aw_usb_read(dev, buf, sizeof(*buf)) || !aw_read_fel_status(dev))
+		return false;
 	buf->soc_id = (le32toh(buf->soc_id) >> 8) & 0xFFFF;
 	buf->unknown_0a = le32toh(buf->unknown_0a);
-	buf->protocol = le32toh(buf->protocol);
+	buf->protocol = le16toh(buf->protocol);
 	buf->scratchpad = le32toh(buf->scratchpad);
 	buf->pad[0] = le32toh(buf->pad[0]);
 	buf->pad[1] = le32toh(buf->pad[1]);
+	return true;
 }
 
 /* AW_FEL_1_READ request */
-void aw_fel_read(feldev_handle *dev, uint32_t offset, void *buf, size_t len)
+bool aw_fel_read(feldev_handle *dev, uint32_t offset, void *buf, size_t len)
 {
-	aw_send_fel_request(dev, AW_FEL_1_READ, offset, len);
-	aw_usb_read(dev, buf, len);
-	aw_read_fel_status(dev);
+	return aw_send_fel_request(dev, AW_FEL_1_READ, offset, len) &&
+	       aw_usb_read(dev, buf, len) && aw_read_fel_status(dev);
 }
 
-/* AW_FEL_1_WRITE request */
-static void aw_fel_write_raw(feldev_handle *dev, const void *buf, uint32_t offset, size_t len)
+static bool aw_fel_write_raw(feldev_handle *dev, const void *buf, uint32_t offset,
+			     size_t len, bool progress)
 {
-	if (len == 0)
-		return;
-
-	aw_send_fel_request(dev, AW_FEL_1_WRITE, offset, len);
-	aw_usb_write(dev, buf, len, false);
-	aw_read_fel_status(dev);
+	return !len || (aw_send_fel_request(dev, AW_FEL_1_WRITE, offset, len) &&
+			aw_send_usb_request(dev, AW_USB_WRITE, len) &&
+			usb_bulk_send(dev, dev->usb->endpoint_out, buf, len, progress) &&
+			aw_read_usb_response(dev) && aw_read_fel_status(dev));
 }
 
 /* AW_FEL_1_EXEC request */
-void aw_fel_execute(feldev_handle *dev, uint32_t offset)
+bool aw_fel_execute(feldev_handle *dev, uint32_t offset)
 {
-	aw_send_fel_request(dev, AW_FEL_1_EXEC, offset, 0);
+	return aw_send_fel_request(dev, AW_FEL_1_EXEC, offset, 0) && aw_read_fel_status(dev);
+}
+
+void aw_fel_execute_may_disconnect(feldev_handle *dev, uint32_t offset)
+{
+	/* Both OUT transfers must succeed. Only the replies may be lost. */
+	if (!aw_send_fel_payload(dev, AW_FEL_1_EXEC, offset, 0)) {
+		fprintf(stderr, "Failed to send FEL EXEC request\n");
+		exit(2);
+	}
+	dev->disconnected = true;
+	dev->usb->deadline = monotonic_ms() + USB_DISCONNECT_TIMEOUT;
+	/* The ROM may still need the status request after a short USB reply. */
+	aw_read_usb_response(dev);
 	aw_read_fel_status(dev);
 }
 
-static void aw_disable_icache(feldev_handle *dev)
+static bool aw_disable_icache(feldev_handle *dev)
 {
 	soc_info_t *soc_info = dev->soc_info;
 	uint32_t arm_code[] = {
@@ -246,18 +313,19 @@ static void aw_disable_icache(feldev_handle *dev)
 		htole32(0xf57ff06f), /* isb sy */
 		htole32(0xe12fff1e), /* bx  lr */
 	};
-	aw_fel_write_raw(dev, arm_code, soc_info->scratch_addr, sizeof(arm_code));
-	aw_fel_execute(dev, soc_info->scratch_addr);
+	return aw_fel_write_raw(dev, arm_code, soc_info->scratch_addr, sizeof(arm_code), false) &&
+	       aw_fel_execute(dev, soc_info->scratch_addr);
 }
 
-void aw_fel_write(feldev_handle *dev, const void *buf, uint32_t offset, size_t len)
+bool aw_fel_write(feldev_handle *dev, const void *buf, uint32_t offset, size_t len)
 {
 	if (dev->soc_info->flags & NEEDS_ICACHE_FIX &&
 	    !dev->usb->icache_hacked) {
-		aw_disable_icache(dev);
+		if (!aw_disable_icache(dev))
+			return false;
 		dev->usb->icache_hacked = true;
 	}
-	aw_fel_write_raw(dev, buf, offset, len);
+	return aw_fel_write_raw(dev, buf, offset, len, false);
 }
 
 /*
@@ -268,12 +336,7 @@ void aw_fel_write(feldev_handle *dev, const void *buf, uint32_t offset, size_t l
 void aw_fel_write_buffer(feldev_handle *dev, const void *buf, uint32_t offset,
 			 size_t len, bool progress)
 {
-	if (len == 0)
-		return;
-
-	aw_send_fel_request(dev, AW_FEL_1_WRITE, offset, len);
-	aw_usb_write(dev, buf, len, progress);
-	aw_read_fel_status(dev);
+	aw_fel_write_raw(dev, buf, offset, len, progress);
 }
 
 /*
@@ -287,10 +350,10 @@ void aw_fel_write_buffer(feldev_handle *dev, const void *buf, uint32_t offset,
 #define LCODE_MAX_WORDS  (LCODE_MAX_TOTAL - LCODE_ARM_WORDS) /* data words */
 
 /* multiple "readl" from sequential addresses to a destination buffer */
-static void aw_fel_readl_n(feldev_handle *dev, uint32_t addr,
+static bool aw_fel_readl_n(feldev_handle *dev, uint32_t addr,
 			   uint32_t *dst, size_t count)
 {
-	if (count == 0) return;
+	if (count == 0) return true;
 	if (count > LCODE_MAX_WORDS) {
 		fprintf(stderr,
 			"ERROR: Max. word count exceeded, truncating aw_fel_readl_n() transfer\n");
@@ -317,31 +380,34 @@ static void aw_fel_readl_n(feldev_handle *dev, uint32_t addr,
 	assert(sizeof(arm_code) == LCODE_ARM_SIZE);
 
 	/* scratch buffer setup: transfers ARM code, including addr and count */
-	aw_fel_write(dev, arm_code, dev->soc_info->scratch_addr, sizeof(arm_code));
-	/* execute code, read back the result */
-	aw_fel_execute(dev, dev->soc_info->scratch_addr);
 	uint32_t buffer[count];
-	aw_fel_read(dev, dev->soc_info->scratch_addr + LCODE_ARM_SIZE,
-		    buffer, sizeof(buffer));
+	uint32_t scratch = dev->soc_info->scratch_addr;
+	if (!aw_fel_write(dev, arm_code, scratch, sizeof(arm_code)) ||
+	    !aw_fel_execute(dev, scratch) ||
+	    !aw_fel_read(dev, scratch + LCODE_ARM_SIZE, buffer, sizeof(buffer)))
+		return false;
 	/* extract values to destination buffer */
 	uint32_t *val = buffer;
 	while (count-- > 0)
 		*dst++ = le32toh(*val++);
+	return true;
 }
 
 /*
  * aw_fel_readl_n() wrapper that can handle large transfers. If necessary,
  * those will be done in separate 'chunks' of no more than LCODE_MAX_WORDS.
  */
-void fel_readl_n(feldev_handle *dev, uint32_t addr, uint32_t *dst, size_t count)
+bool fel_readl_n(feldev_handle *dev, uint32_t addr, uint32_t *dst, size_t count)
 {
 	while (count > 0) {
 		size_t n = count > LCODE_MAX_WORDS ? LCODE_MAX_WORDS : count;
-		aw_fel_readl_n(dev, addr, dst, n);
+		if (!aw_fel_readl_n(dev, addr, dst, n))
+			return false;
 		addr += n * sizeof(uint32_t);
 		dst += n;
 		count -= n;
 	}
+	return true;
 }
 
 /* multiple "writel" from a source buffer to sequential addresses */
@@ -549,7 +615,7 @@ void fel_clrsetbits_le32(feldev_handle *dev,
  * SoCs. This function uses an alternative, register-based approach to retrieve
  * the values.
  */
-static void fel_get_sid_registers(feldev_handle *dev, uint32_t *result,
+static bool fel_get_sid_registers(feldev_handle *dev, uint32_t *result,
 				   uint32_t offset, uint32_t length)
 {
 	uint32_t arm_code[] = {
@@ -583,14 +649,14 @@ static void fel_get_sid_registers(feldev_handle *dev, uint32_t *result,
 		htole32(offset + length),	/* where to stop to read */
 		/* retrieved SID values go here */
 	};
-	/* write and execute code */
-	aw_fel_write(dev, arm_code, dev->soc_info->scratch_addr, sizeof(arm_code));
-	aw_fel_execute(dev, dev->soc_info->scratch_addr);
-	/* read back the result */
-	aw_fel_read(dev, dev->soc_info->scratch_addr + sizeof(arm_code),
-		    result, length);
+	uint32_t scratch = dev->soc_info->scratch_addr;
+	if (!aw_fel_write(dev, arm_code, scratch, sizeof(arm_code)) ||
+	    !aw_fel_execute(dev, scratch) ||
+	    !aw_fel_read(dev, scratch + sizeof(arm_code), result, length))
+		return false;
 	for (unsigned i = 0; i < length / 4; i++)
 		result[i] = le32toh(result[i]);
+	return true;
 }
 
 /**
@@ -618,14 +684,40 @@ int fel_read_sid(feldev_handle *dev, uint32_t *result,
 	if ((offset & 3) || (length & 3))	/* needs to be 32-bit aligned */
 		return -3;
 
+	/*
+	 * R528/T113 and the RISC-V D1 share a FEL ID. Both SID access
+	 * methods below execute ARM code, so identify the R528 BootROM by
+	 * its reset instruction first. This read uses only the FEL protocol.
+	 */
+	if (soc->soc_id == 0x1859) {
+		uint32_t reset;
+
+		if (!aw_fel_read(dev, 0, &reset, sizeof(reset)) ||
+		    le32toh(reset) != 0xea000019)
+			return -1;
+	}
+
 	if (soc->flags & NEEDS_SID_FIX || force_workaround)
-		/* Work around SID issues by using ARM thunk code */
-		fel_get_sid_registers(dev, result, offset, length);
-	else
-		/* Read SID directly from memory */
-		fel_readl_n(dev, soc->sid_base + soc->sid_offset + offset,
-			    result, length / 4);
-	return 0;
+		return fel_get_sid_registers(dev, result, offset, length) ? 0 : -1;
+	return fel_readl_n(dev, soc->sid_base + soc->sid_offset + offset,
+			   result, length / 4) ? 0 : -1;
+}
+
+void fel_format_sid(char *str, const uint32_t sid[4])
+{
+	snprintf(str, FEL_SID_STR_SIZE, "%08x:%08x:%08x:%08x",
+		 sid[0], sid[1], sid[2], sid[3]);
+}
+
+bool feldev_read_sid_string(feldev_handle *dev, char *str)
+{
+	uint32_t sid[4];
+
+	if (fel_read_sid(dev, sid, 0, sizeof(sid), false) < 0 ||
+	    !(sid[0] | sid[1] | sid[2] | sid[3]))
+		return false;
+	fel_format_sid(str, sid);
+	return true;
 }
 
 /* general functions, "FEL device" management */
@@ -667,26 +759,25 @@ static int feldev_get_endpoint(feldev_handle *dev)
 	}
 
 	libusb_free_config_descriptor(config);
+	if (!dev->usb->endpoint_in || !dev->usb->endpoint_out)
+		return LIBUSB_ERROR_NOT_FOUND;
 	return LIBUSB_SUCCESS;
 }
 
 /* claim USB interface associated with the libusb handle for a FEL device */
-static void feldev_claim(feldev_handle *dev)
+static int feldev_claim(feldev_handle *dev)
 {
 	int rc = libusb_claim_interface(dev->usb->handle, 0);
 #if defined(__linux__)
-	if (rc != LIBUSB_SUCCESS) {
-		libusb_detach_kernel_driver(dev->usb->handle, 0);
+	if (rc != LIBUSB_SUCCESS && libusb_kernel_driver_active(dev->usb->handle, 0) == 1 &&
+	    libusb_detach_kernel_driver(dev->usb->handle, 0) == 0) {
 		dev->usb->iface_detached = true;
 		rc = libusb_claim_interface(dev->usb->handle, 0);
+		if (rc)
+			libusb_attach_kernel_driver(dev->usb->handle, 0);
 	}
 #endif
-	if (rc)
-		usb_error(rc, "libusb_claim_interface()", 1);
-
-	rc = feldev_get_endpoint(dev);
-	if (rc)
-		usb_error(rc, "FAILED to get FEL mode endpoint addresses!", 1);
+	return rc;
 }
 
 /* release USB interface associated with the libusb handle for a FEL device */
@@ -699,87 +790,86 @@ static void feldev_release(feldev_handle *dev)
 #endif
 }
 
-/* open handle to desired FEL device */
-feldev_handle *feldev_open(int busnum, int devnum,
-			   uint16_t vendor_id, uint16_t product_id)
+static bool usb_device_matches(libusb_device *usb, uint16_t vid, uint16_t pid)
 {
-	if (!fel_lib_initialized) /* if not already done: auto-initialize */
-		feldev_init();
-	feldev_handle *result = calloc(1, sizeof(feldev_handle));
-	if (!result) {
-		fprintf(stderr, "FAILED to allocate feldev_handle memory.\n");
-		exit(1);
-	}
-	result->usb = calloc(1, sizeof(felusb_handle));
-	if (!result->usb) {
-		fprintf(stderr, "FAILED to allocate felusb_handle memory.\n");
-		free(result);
-		exit(1);
-	}
+	struct libusb_device_descriptor desc;
 
+	return !libusb_get_device_descriptor(usb, &desc) &&
+	       desc.idVendor == vid && desc.idProduct == pid;
+}
+
+/* Takes ownership of handle. */
+static feldev_handle *feldev_from_usb(libusb_device_handle *handle, bool probing,
+				      uint64_t deadline)
+{
+	feldev_handle *dev = calloc(1, sizeof(*dev));
+	if (!dev || !(dev->usb = calloc(1, sizeof(*dev->usb)))) {
+		perror("Allocating FEL device");
+		exit(1);
+	}
+	dev->usb->handle = handle;
+	dev->usb->probing = probing;
+	dev->usb->deadline = deadline;
+	dev->usb_full_speed = libusb_get_device_speed(libusb_get_device(handle)) == LIBUSB_SPEED_FULL;
+
+	int rc = feldev_claim(dev);
+	if (rc)
+		goto fail;
+	rc = feldev_get_endpoint(dev);
+	if (rc || !aw_fel_get_version(dev, &dev->soc_version)) {
+		feldev_release(dev);
+		goto fail;
+	}
+	get_soc_name_from_id(dev->soc_name, dev->soc_version.soc_id);
+	dev->soc_info = get_soc_info_from_version(&dev->soc_version);
+	return dev;
+
+fail:
+	if (!probing)
+		usb_error(rc, "Opening FEL interface", 1);
+	libusb_close(handle);
+	free(dev->usb);
+	free(dev);
+	return NULL;
+}
+
+feldev_handle *feldev_open(int busnum, int devnum, uint16_t vendor_id, uint16_t product_id)
+{
+	libusb_device_handle *handle = NULL;
+
+	if (!fel_lib_initialized)
+		feldev_init();
 	if (busnum < 0 || devnum < 0) {
-		/* With the default values (busnum -1, devnum -1) we don't care
-		 * for a specific USB device; so let libusb open the first
-		 * device that matches VID/PID.
-		 */
-		result->usb->handle = libusb_open_device_with_vid_pid(NULL, vendor_id, product_id);
-		if (!result->usb->handle) {
-			switch (errno) {
-			case EACCES:
+		handle = libusb_open_device_with_vid_pid(NULL, vendor_id, product_id);
+		if (!handle) {
+			if (errno == EACCES)
 				fprintf(stderr, "ERROR: You don't have permission to access Allwinner USB FEL device\n");
-				break;
-			default:
+			else
 				fprintf(stderr, "ERROR: Allwinner USB FEL device not found!\n");
-				break;
-			}
 			exit(1);
 		}
 	} else {
-		/* look for specific bus and device number */
-		bool found = false;
-		ssize_t rc, i;
 		libusb_device **list;
-
-		rc = libusb_get_device_list(NULL, &list);
-		if (rc < 0)
-			usb_error(rc, "libusb_get_device_list()", 1);
-		for (i = 0; i < rc; i++) {
-			if (libusb_get_bus_number(list[i]) == busnum
-			    && libusb_get_device_address(list[i]) == devnum) {
-				found = true; /* bus:devnum matched */
-				struct libusb_device_descriptor desc;
-				libusb_get_device_descriptor(list[i], &desc);
-				if (desc.idVendor != vendor_id
-				    || desc.idProduct != product_id) {
-					fprintf(stderr, "ERROR: Bus %03d Device %03d not a FEL device "
-						"(expected %04x:%04x, got %04x:%04x)\n", busnum, devnum,
-						vendor_id, product_id, desc.idVendor, desc.idProduct);
-					exit(1);
-				}
-				/* open handle to this specific device (incrementing its refcount) */
-				rc = libusb_open(list[i], &result->usb->handle);
-				if (rc != 0)
-					usb_error(rc, "libusb_open()", 1);
-				break;
-			}
+		ssize_t count = libusb_get_device_list(NULL, &list);
+		if (count < 0)
+			usb_error(count, "libusb_get_device_list()", 1);
+		for (ssize_t i = 0; i < count; i++) {
+			if (libusb_get_bus_number(list[i]) != busnum ||
+			    libusb_get_device_address(list[i]) != devnum ||
+			    !usb_device_matches(list[i], vendor_id, product_id))
+				continue;
+			int rc = libusb_open(list[i], &handle);
+			if (rc)
+				usb_error(rc, "libusb_open()", 1);
+			break;
 		}
 		libusb_free_device_list(list, true);
-
-		if (!found) {
-			fprintf(stderr, "ERROR: Bus %03d Device %03d not found in libusb device list\n",
-				busnum, devnum);
+		if (!handle) {
+			fprintf(stderr, "ERROR: No FEL device at %03d:%03d\n", busnum, devnum);
 			exit(1);
 		}
 	}
-
-	feldev_claim(result); /* claim interface, detect USB endpoints */
-
-	/* retrieve BROM version and SoC information */
-	aw_fel_get_version(result, &result->soc_version);
-	get_soc_name_from_id(result->soc_name, result->soc_version.soc_id);
-	result->soc_info = get_soc_info_from_version(&result->soc_version);
-
-	return result;
+	return feldev_from_usb(handle, false, 0);
 }
 
 /* close FEL device (optional, dev may be NULL) */
@@ -787,7 +877,8 @@ void feldev_close(feldev_handle *dev)
 {
 	if (dev) {
 		if (dev->usb->handle) {
-			feldev_release(dev);
+			if (!dev->disconnected)
+				feldev_release(dev);
 			libusb_close(dev->usb->handle);
 		}
 		free(dev->usb); /* release memory allocated for felusb_handle */
@@ -804,71 +895,158 @@ void feldev_init(void)
 
 void feldev_done(feldev_handle *dev)
 {
+	bool disconnected = dev && dev->disconnected;
+
 	feldev_close(dev);
 	free(dev);
-	if (fel_lib_initialized) libusb_exit(NULL);
+	if (fel_lib_initialized && !disconnected) {
+		libusb_exit(NULL);
+		fel_lib_initialized = false;
+	}
 }
 
-/*
- * Enumerate (all) FEL devices. Allocates a list (array of feldev_list_entry)
- * and optionally returns the number of elements via "count". You may
- * alternatively detect the end of the list by checking the entry's soc_version
- * for a zero ID.
- * It's your responsibility to call free() on the result later.
- */
-feldev_list_entry *list_fel_devices(size_t *count)
+/* Ignore devices that were already at high speed before the switch. */
+static bool was_present(libusb_device **before, libusb_device *device)
 {
-	feldev_list_entry *list, *entry;
-	ssize_t rc, i;
-	libusb_context *ctx;
+	for (; *before; before++)
+		if (libusb_get_bus_number(*before) == libusb_get_bus_number(device) &&
+		    libusb_get_device_address(*before) == libusb_get_device_address(device))
+			return true;
+	return false;
+}
+
+/* Either collect the device list or keep the handle whose SID was verified. */
+static feldev_handle *scan_fel_devices(feldev_list_entry **entries, size_t *count,
+				       const char *sid, libusb_device **before,
+				       uint64_t deadline)
+{
 	libusb_device **usb;
-	struct libusb_device_descriptor desc;
-	feldev_handle *dev;
+	feldev_handle *match = NULL;
 	size_t devices = 0;
+	bool ambiguous = false;
 
-	libusb_init(&ctx);
-	rc = libusb_get_device_list(ctx, &usb);
-	if (rc < 0)
-		usb_error(rc, "libusb_get_device_list()", 1);
-
-	/*
-	 * Size our array to hold entries for every USB device,
-	 * plus an empty one at the end (for list termination).
-	 */
-	list = calloc(rc + 1, sizeof(feldev_list_entry));
-	if (!list) {
-		fprintf(stderr, "list_fel_devices() FAILED to allocate list memory.\n");
-		exit(1);
+	if (!fel_lib_initialized)
+		feldev_init();
+	ssize_t n = libusb_get_device_list(NULL, &usb);
+	if (n < 0) {
+		if (!before)
+			usb_error(n, "libusb_get_device_list()", 1);
+		return NULL;
+	}
+	if (entries) {
+		*entries = calloc(n + 1, sizeof(**entries)); /* zero-terminated */
+		if (!*entries) {
+			perror("Allocating FEL device list");
+			exit(1);
+		}
 	}
 
-	for (i = 0; i < rc; i++) {
-		libusb_get_device_descriptor(usb[i], &desc);
-		if (desc.idVendor != AW_USB_VENDOR_ID
-		    || desc.idProduct != AW_USB_PRODUCT_ID)
-		continue; /* not an Allwinner FEL device */
+	for (ssize_t i = 0; i < n; i++) {
+		libusb_device_handle *handle;
 
-		entry = list + devices; /* pointer to current feldev_list_entry */
-		devices += 1;
+		if (before && monotonic_ms() >= deadline)
+			break;
+		if (!usb_device_matches(usb[i], AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID))
+			continue;
+		if (before && (libusb_get_device_speed(usb[i]) != LIBUSB_SPEED_HIGH ||
+			       was_present(before, usb[i])))
+			continue;
+		if (libusb_open(usb[i], &handle))
+			continue;
+		feldev_handle *dev = feldev_from_usb(handle, true, deadline);
+		if (!dev)
+			continue;
 
-		entry->busnum = libusb_get_bus_number(usb[i]);
-		entry->devnum = libusb_get_device_address(usb[i]);
-		dev = feldev_open(entry->busnum, entry->devnum,
-				  AW_USB_VENDOR_ID, AW_USB_PRODUCT_ID);
+		if (entries) {
+			feldev_list_entry *entry = *entries + devices++;
+			entry->busnum = libusb_get_bus_number(usb[i]);
+			entry->devnum = libusb_get_device_address(usb[i]);
+			entry->soc_version = dev->soc_version;
+			entry->soc_info = dev->soc_info;
+			memcpy(entry->soc_name, dev->soc_name, sizeof(entry->soc_name));
+			if (fel_read_sid(dev, entry->SID, 0, sizeof(entry->SID), false))
+				memset(entry->SID, 0, sizeof(entry->SID));
+		} else {
+			char candidate[FEL_SID_STR_SIZE];
 
-		/* copy relevant fields */
-		entry->soc_version = dev->soc_version;
-		entry->soc_info = dev->soc_info;
-		strncpy(entry->soc_name, dev->soc_name, sizeof(soc_name_t));
-
-		/* retrieve SID bits */
-		fel_read_sid(dev, entry->SID, 0, 16, false);
-
+			if (feldev_read_sid_string(dev, candidate) && !strcmp(candidate, sid)) {
+				if (!match) {
+					match = dev;
+					continue;
+				}
+				ambiguous = true;
+			}
+		}
 		feldev_close(dev);
 		free(dev);
+		if (ambiguous)
+			break;
 	}
 	libusb_free_device_list(usb, true);
-	libusb_exit(ctx);
+	if (ambiguous) {
+		feldev_close(match);
+		free(match);
+		fprintf(stderr, "Multiple FEL devices match SID %s\n", sid);
+		exit(1);
+	}
+	if (count)
+		*count = devices;
+	if (match) {
+		if (before && monotonic_ms() >= deadline) {
+			feldev_close(match);
+			free(match);
+			return NULL;
+		}
+		match->usb->probing = false;
+		match->usb->deadline = 0;
+	}
+	return match;
+}
 
-	if (count) *count = devices;
+feldev_list_entry *list_fel_devices(size_t *count)
+{
+	feldev_list_entry *list;
+
+	scan_fel_devices(&list, count, NULL, NULL, 0);
 	return list;
+}
+
+feldev_handle *feldev_open_by_sid(const char *sid)
+{
+	return scan_fel_devices(NULL, NULL, sid, NULL, 0);
+}
+
+/* Consumes dev. Only a new high-speed enumeration can be the switched device. */
+feldev_handle *feldev_exec_reconnect(feldev_handle *dev, uint32_t addr, const char *sid)
+{
+	libusb_device **before;
+	ssize_t n = libusb_get_device_list(NULL, &before);
+	if (n < 0)
+		usb_error(n, "libusb_get_device_list()", 1);
+	size_t kept = 0;
+	for (ssize_t i = 0; i < n; i++) {
+		if (libusb_get_device_speed(before[i]) == LIBUSB_SPEED_HIGH)
+			before[kept++] = before[i];
+		else
+			libusb_unref_device(before[i]);
+	}
+	before[kept] = NULL;
+
+	aw_fel_execute_may_disconnect(dev, addr);
+	feldev_done(dev);
+
+	uint64_t deadline = monotonic_ms() + FEL_REENUM_TIMEOUT_MS;
+	do {
+		dev = scan_fel_devices(NULL, NULL, sid, before, deadline);
+		uint64_t now = monotonic_ms();
+		if (dev || now >= deadline)
+			break;
+		unsigned ms = deadline - now < FEL_REENUM_RETRY_MS ?
+			      deadline - now : FEL_REENUM_RETRY_MS;
+		struct timespec req = { .tv_nsec = ms * 1000000 };
+		nanosleep(&req, NULL);
+	} while (monotonic_ms() < deadline);
+
+	libusb_free_device_list(before, true);
+	return dev;
 }
