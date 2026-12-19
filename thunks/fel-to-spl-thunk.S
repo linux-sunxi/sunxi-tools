@@ -31,7 +31,7 @@ SWAPTBL		.req	r4
 FULLSIZE	.req	r5
 BUFSIZE		.req	r6
 CHECKSUM	.req	r7
-SPL_ADDR	.req	r8
+STATUS_ADDR	.req	r8
 
 entry_point:
 	b	setup_stack
@@ -43,7 +43,7 @@ stack_end:
 
 	/* A function, which walks the table and swaps all buffers */
 swap_all_buffers:
-	adr	SWAPTBL,   appended_data + 4
+	adr	SWAPTBL,   swap_table
 swap_next_buffer:
 	ldr	BUF1,      [SWAPTBL],  #4
 	ldr	BUF2,      [SWAPTBL],  #4
@@ -60,7 +60,7 @@ swap_next_word:
 	b	swap_next_buffer
 
 setup_stack: /* Save the original SP, LR and CPSR to stack */
-	ldr	SPL_ADDR,  appended_data
+	ldr	STATUS_ADDR, status_addr
 	adr	BUF1,      stack_end
 	str	sp,        [BUF1, #-4]!
 	mov	sp,        BUF1
@@ -80,22 +80,20 @@ setup_stack: /* Save the original SP, LR and CPSR to stack */
 	bl	swap_all_buffers
 
 verify_checksum:
-	ldr	CHECKSUM,  checksum_seed
-	mov	BUF1,      SPL_ADDR
-	ldr     FULLSIZE,  [BUF1, #16]
+	/* Check exactly what the host staged, including any relocated TOC0 firmware. */
+	adr	TMP1,      appended_data
+	ldmia	TMP1,      {BUF1, FULLSIZE, CHECKSUM}
 check_next_word:
 	ldr	TMP1,      [BUF1],   #4
+	sub	CHECKSUM,  CHECKSUM, TMP1
 	subs	FULLSIZE,  FULLSIZE, #4
-	add	CHECKSUM,  CHECKSUM, TMP1
 	bne	check_next_word
-
-	ldr	TMP1,      [SPL_ADDR, #12]
-	subs	CHECKSUM,  CHECKSUM, TMP1, lsl #1
+	cmp	CHECKSUM,  #0
 	bne	checksum_is_bad
 
-	/* Change 'eGON.BT0' -> 'eGON.FEL' */
-	ldr	TMP1,	   egon_fel_str
-	str	TMP1,      [SPL_ADDR, #8]
+	/* Both formats use the .FEL suffix before entering the SPL. */
+	ldr	TMP1,	   fel_str
+	str	TMP1,      [STATUS_ADDR]
 
 	/*
 	 * Call the SPL code, but before that make sure the CPU sees the
@@ -115,21 +113,21 @@ check_next_word:
 	and	TMP1, TMP1, #(0xf << 16)	/* architecture */
 	cmp	TMP1, #(0x6 << 16)		/* ARMv5TEJ */
 	mcrgt	p15, 0, TMP1, c7, c5, 4		/* CP15ISB, if > ARMv5TEJ */
-	blx	SPL_ADDR
+	ldr	TMP1,      spl_entry
+	blx	TMP1
 
 	/* Return back to FEL */
 	b	return_to_fel
 
 cache_is_unsupported:
-	/* Bail out if cache is enabled and change 'eGON.BT0' -> 'eGON.???' */
+	/* Bail out if cache is enabled. */
 	ldr	TMP1,	   cache_enabled_str
-	str	TMP1,      [SPL_ADDR, #8]
+	str	TMP1,      [STATUS_ADDR]
 	b	return_to_fel_noswap
 
 checksum_is_bad:
-	/* The checksum test failed, so change 'eGON.BT0' -> 'eGON.BAD' */
 	ldr	TMP1,	   checksum_failed_str
-	str	TMP1,      [SPL_ADDR, #8]
+	str	TMP1,      [STATUS_ADDR]
 
 return_to_fel:
 	bl	swap_all_buffers
@@ -139,24 +137,16 @@ return_to_fel_noswap:
 	ldr     sp,        [sp]
 	bx	lr
 
-checksum_seed:
-	.word	0x5f0a6c39
-egon_fel_str:
+fel_str:
 	.ascii	".FEL"
 cache_enabled_str:
 	.ascii	".???"
 checksum_failed_str:
 	.ascii	".BAD"
 
+/* fel.c appends the SRAM base, byte count, expected word sum, entry address,
+ * address of the four-byte status suffix, and terminated swap table. */
 appended_data:
-/*
- * The appended data uses the following format:
- *
- *     struct {
- *         uint32_t          spl_addr;
- *         sram_swap_buffers swaptbl[];
- *     };
- *
- * More details about the 'spl_addr' variable and the 'sram_swap_buffers'
- * struct can be found in the 'fel.c' source file.
- */
+	.set spl_entry,   appended_data + 12
+	.set status_addr, appended_data + 16
+	.set swap_table,  appended_data + 20
