@@ -189,6 +189,12 @@ sram_swap_buffers a523_sram_swap_buffers[] = {
 	{ .buf1 = 0x45000, .buf2 = 0x40200, .size = 0x0400 },
 	{ .size = 0 }  /* End of the table */
 };
+
+sram_swap_buffers a733_sram_swap_buffers[] = {
+	{ .buf1 = 0x47000, .buf2 = 0x92400, .size = 0x1C00 },
+	{ .size = 0 }  /* End of the table */
+};
+
 /*
  * Some SoCs put both stacks, BSS and data segments at the end of a comparably
  * large SRAM, so we don't need to move anything around.
@@ -769,6 +775,20 @@ soc_info_t soc_info_table[] = {
 		.gpio_base    = H6_PIO_BASE,
 		.ccu_base     = H6_CCM_BASE,
 		.flags        = H6_STYLE_CLOCKS,
+	},{
+		.soc_id       = 0x1903, /* Allwinner A733 */
+		.name         = "A733",
+		.spl_addr     = 0x47000,
+		.scratch_addr = 0x46000,
+		.thunk_addr   = 0x45e00, .thunk_size = 0x200,
+		.swap_buffers = a733_sram_swap_buffers,
+		.sram_size    = 308 * 1024,
+		.sid_base     = 0x03006000,
+		.sid_offset   = 0x200,
+		.sid_sections = generic_2k_sid_maps,
+		.rvbar_reg    = 0x08001004,
+		.watchdog     = &wd_a523_compat,
+		.flags        = NEEDS_ICACHE_FIX,
 	},{
 		.swap_buffers = NULL /* End of the table */
 	}
